@@ -24,7 +24,9 @@ start+3.0 / end-2.0，覆盖不到这两个时刻，故不能替代本工具。
   --boundaries 模式：0=观测完成（读数不改变退出码），2=无从观测。
 """
 import argparse
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -83,6 +85,153 @@ def composition_duration(html: str):
     except ValueError:
         return None
     return total if total > 0 else None
+
+
+# ── 画布尺寸＝零渲染探针的视口（2026-12-04 声学数据篇复盘 P2）────────────
+# 存在理由（实测，非推演）：本工具此前固定 `--window-size=1920,1080`。空窗判据的取样带
+# 高度由**截图实测帧高**推导（`y0 = h × 120/1080`、下界 `subtitle_safety_line(h)`），
+# 于是竖屏件（92 份项目里 20 份声明 1080×1920）被压进横屏视口去量"纵向铺展度"——
+# 量的是从未存在过的画面。声学数据篇 s12 的 A/B（同场、同采样时刻、零渲染）：
+#   修正前视口 1920×1080 → early 0.2649 / late 0.5473 / ratio 0.484 → OK（漏判）
+#   画布视口 1080×1920 → early 0.0167 / late 0.3564 / ratio 0.047 → VACUUM
+# 后者与渲染后终检同向（`visual_boundary_check` 在同一片上判 14% vs 40% → FAIL）。
+# 判据本身（35%/15%）无需改动：成因是视口而非阈值，调阈值反而把视口错配永久掩盖。
+# 修后正向对照：成品帧 0.2439/0.3974 对同一片探针读数 0.2432/0.3944，逐场 Δ ≤ 0.003，
+# 即"渲染前同口径"成立。
+# 三条腿的次序与 `preview_capture.js:readCompositionSize` 逐字同形（属性 → body CSS →
+# 回落），两份读法不一致即"同一事实两套真相"；用例锁定两侧在同批夹具上给同一尺寸。
+FALLBACK_COMPOSITION_SIZE = (1920, 1080)
+SRC_ATTR = "data-width/data-height"
+SRC_BODY = "body CSS width/height 字面声明"
+SRC_MISSING = "未声明（回落横屏基线）"
+SRC_HALF = "半声明（仅一维，回落横屏基线）"
+SRC_INVALID = "非法（非正数或非数字，回落横屏基线）"
+SRC_READ_FAILED = "读失败（回落横屏基线）"
+_CONFIRMED_SOURCES = (SRC_ATTR, SRC_BODY)
+
+# ── 时间轴驱动状态（2026-12-18 A2 修复批）─────────────────────────────────
+# 探针 seek 两腿（全局 tl 或 window.__timelines 唯一条目）取不到/seek 抛错时，两帧
+# 都停在 t=0、early==late，旧实现照常出读数甚至 PASS（E4 真 Chrome 实测：无驱动
+# 静态页与空初始帧均 rc=0 PASS、两帧 sha256 逐字节相同）。驱动状态由注入脚本写进
+# DOM 属性，再用 --dump-dom 读回；非 ok 一律 UNTESTED(2)，不按未 seek 的帧裁定。
+DRIVER_ATTR = "data-cvp-driver"
+DRIVER_OK = "ok"
+DRIVER_NO_DRIVER = "no_driver"
+DRIVER_SEEK_ERROR = "seek_error"
+
+_ATTR_W = re.compile(r'data-width\s*=\s*"([^"]*)"')
+_ATTR_H = re.compile(r'data-height\s*=\s*"([^"]*)"')
+_BODY_BLOCK = re.compile(r'body\s*\{([^}]*)\}')
+_BODY_W = re.compile(r'(?:^|[;\s])width\s*:\s*([^;}\s]+)')
+_BODY_H = re.compile(r'(?:^|[;\s])height\s*:\s*([^;}\s]+)')
+
+
+def _parse_positive_int(raw, allow_px=False):
+    s = str(raw).strip()
+    if allow_px:
+        if not s.endswith("px"):
+            return None
+        s = s[:-2].strip()
+    if not re.fullmatch(r'[+-]?\d+', s):
+        return None
+    n = int(s)
+    return n if n > 0 else None
+
+
+def _fallback_size(source):
+    return FALLBACK_COMPOSITION_SIZE[0], FALLBACK_COMPOSITION_SIZE[1], source
+
+
+def viewport_confirmed(source) -> bool:
+    """source 是否来自已确认的合法声明腿（仅属性/body CSS 两腿有效尺寸为真）。"""
+    return source in _CONFIRMED_SOURCES
+
+
+def composition_size(html: str):
+    """画布尺寸（＝探针视口）→ (w, h, source)。
+
+    归因六态（不可确认一律回落并各自点名）：属性腿 / body CSS 腿 / 未声明 /
+    半声明（仅一维）/ 非法（0、负、非数字）/ 读失败。只有两条声明腿的合法正数
+    算「已确认」；其余调用方须落 UNTESTED，不得按回落画布读出 PASS。
+    """
+    mw, mh = _ATTR_W.search(html), _ATTR_H.search(html)
+    if mw or mh:
+        if not (mw and mh):
+            return _fallback_size(SRC_HALF)
+        w = _parse_positive_int(mw.group(1))
+        h = _parse_positive_int(mh.group(1))
+        if w is None or h is None:
+            return _fallback_size(SRC_INVALID)
+        return w, h, SRC_ATTR
+    m = _BODY_BLOCK.search(html)
+    if m:
+        bw = _BODY_W.search(m.group(1))
+        bh = _BODY_H.search(m.group(1))
+        if bw or bh:
+            if not (bw and bh):
+                return _fallback_size(SRC_HALF)
+            w = _parse_positive_int(bw.group(1), allow_px=True)
+            h = _parse_positive_int(bh.group(1), allow_px=True)
+            if w is None or h is None:
+                return _fallback_size(SRC_INVALID)
+            return w, h, SRC_BODY
+    return _fallback_size(SRC_MISSING)
+
+
+def viewport_for(html_path: Path):
+    """从 HTML 文件取画布尺寸（探针与源件同源，不另立声明）→ (w, h, source)。"""
+    try:
+        return composition_size(html_path.read_text(encoding="utf-8"))
+    except OSError:
+        return _fallback_size(SRC_READ_FAILED)
+
+
+def format_viewport_note(w: int, h: int, source: str) -> str:
+    """视口读数行的唯一生成点（各模式共用一份文案，禁止各写一句）。"""
+    if viewport_confirmed(source):
+        mark = ""
+    else:
+        mark = (f" ⚠ 画布尺寸未确认（来源：{source}），按 {w}x{h} 回落视口采样"
+                "——竖屏件该读数不可信")
+    return f"  探针视口 {w}x{h}（来源：{source}）{mark}"
+
+
+def driver_status_reason(status: str) -> str:
+    """驱动状态非 ok 时的人读归因（各出口共用一份文案）。"""
+    if status == DRIVER_NO_DRIVER:
+        return ("页面取不到时间轴驱动源（全局 tl 或 window.__timelines 单一条目且可 seek），"
+                "探针无法 seek 到采样时刻")
+    if status == DRIVER_SEEK_ERROR:
+        return "时间轴驱动源存在但 pause/seek 失败，探针无法 seek 到采样时刻"
+    return f"时间轴驱动状态未确认（status={status!r}）"
+
+
+def read_driver_status(chrome: Path, probe: Path, work: Path, size) -> str:
+    """用 headless Chrome --dump-dom 读回探针回传的时间轴驱动状态。
+
+    `size` 必填且无默认值（与 shoot 同纪律：视口错配即非成片几何读数）。
+    DOM 里找不到回传属性一律 raise，由调用方归入 UNTESTED 出口——不得静默当成 ok。
+    """
+    profile = work / "profile_driver"
+    cmd = [
+        str(chrome), "--headless=new", "--disable-gpu", "--no-sandbox",
+        f"--user-data-dir={profile}",
+        "--hide-scrollbars", f"--window-size={size[0]},{size[1]}",
+        "--virtual-time-budget=8000", "--force-device-scale-factor=1",
+        "--dump-dom", probe.as_uri(),
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=180)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(
+            f"时间轴驱动状态取数超时（180s，视口 {size[0]}x{size[1]}）") from e
+    m = re.search(r'data-cvp-driver="([^"]*)"', r.stdout or "")
+    if not m:
+        raise RuntimeError(
+            "页面未回传时间轴驱动状态（Chrome 退出码 "
+            f"{r.returncode}）：{(r.stderr or r.stdout or '')[-400:]}")
+    return m.group(1)
 
 
 def scene_starts(html: str):
@@ -146,17 +295,69 @@ def parse_scenes(html: str):
 # HTML 里的相对资源引用（图片/脚本/样式）。协议头、data URI 与绝对路径（含 //host）
 # 不取——它们不依赖工作目录，复制到探针工作区反而无意义。
 _RELATIVE_REF_RE = re.compile(
-    r'(?:src|href)\s*=\s*["\'](?!https?:|data:|file:|blob:|/)([^"\'#\?]+)', re.I)
+    r'(?ix)'
+    r'(?:'
+    r'(?:src|href|poster)\s*=\s*["\']'
+    r'(?!https?:|data:|file:|blob:|mailto:|tel:|javascript:|//|/)([^"\'#?]+)'
+    r'|url\(\s*["\']?'
+    r'(?!https?:|data:|file:|blob:|mailto:|tel:|javascript:|//|/)([^"\')\s#?]+)'
+    r'|srcset\s*=\s*["\']([^"\']+)["\']'
+    r')'
+)
+_ANCHOR_OPEN_RE = re.compile(r'<a\b[^>]*>', re.I | re.S)
+_REF_SCHEME_RE = re.compile(r'(?i)(?:https?:|data:|file:|blob:|mailto:|tel:|javascript:|//|/)')
+
+
+def _srcset_urls(srcset: str):
+    """按 HTML srcset 候选切出 URL token：URL 是空白分隔的整段，data URI 内逗号不切。"""
+    urls = []
+    i, n = 0, len(srcset)
+    while i < n:
+        while i < n and (srcset[i].isspace() or srcset[i] == ','):
+            i += 1
+        if i >= n:
+            break
+        j = i
+        while j < n and not srcset[j].isspace():
+            j += 1
+        url = srcset[i:j]
+        i = j
+        if url.endswith(','):
+            url = url.rstrip(',')
+            if url:
+                urls.append(url)
+            continue
+        if url:
+            urls.append(url)
+        k = srcset.find(',', i)
+        i = n if k == -1 else k + 1
+    return urls
 
 
 def relative_asset_refs(src: str):
-    """被测 HTML 引用的相对路径资源，去重保序（探针工作目录需要它们才能在位）。"""
+    """被测 HTML 引用的相对路径资源（含 CSS url()/srcset/poster），去重保序。
+
+    `<a href>` 是页面导航不是素材引用，先剥离其开标签；srcset 的 data URI 按
+    单个 URL token 解析，内部逗号不得拆成伪引用。
+    """
     from urllib.parse import unquote
     out = []
-    for ref in _RELATIVE_REF_RE.findall(src):
-        ref = unquote(ref).strip().lstrip('./')
-        if ref and ref not in out:
-            out.append(ref)
+    for m in _RELATIVE_REF_RE.finditer(_ANCHOR_OPEN_RE.sub('', src)):
+        raw_vals = []
+        if m.group(3) is not None:
+            raw_vals.extend(_srcset_urls(m.group(3)))
+        else:
+            raw_vals.append(m.group(1) if m.group(1) is not None else m.group(2))
+        for raw in raw_vals:
+            if not raw:
+                continue
+            if _REF_SCHEME_RE.match(raw.strip()):
+                continue
+            ref = unquote(raw).strip()
+            while ref.startswith("./"):
+                ref = ref[2:]
+            if ref and ref not in out:
+                out.append(ref)
     return out
 
 
@@ -173,10 +374,16 @@ def copy_referenced_assets(html_src: Path, work: Path, refs):
     """
     missing = []
     project = html_src.parent
+    project_resolved = project.resolve()
     for ref in refs:
         src_path = (project / ref).resolve()
         # 只带项目目录内的引用：指向项目外的引用在探针里同样解析不到，点名而非跟随
-        if not str(src_path).startswith(str(project.resolve())) or not src_path.is_file():
+        try:
+            src_path.relative_to(project_resolved)
+        except ValueError:
+            missing.append(ref)
+            continue
+        if not src_path.is_file():
             missing.append(ref)
             continue
         dst = work / ref
@@ -193,25 +400,40 @@ def make_probe(html_src: Path, work: Path):
     injected = src[: src.rindex("</body>")] + """
 <script>
 (function () {
-  var m = location.search.match(/t=([0-9.]+)/);
-  var t = m ? parseFloat(m[1]) : 0;
   window.__ready = false;
-  requestAnimationFrame(function () {
-    requestAnimationFrame(function () {
-      // 驱动源两腿：全局 tl（本仓 69/69 项目都有），取不到则回退渲染器真正驱动的
-      // window.__timelines 注册表（唯一条目）。旧实现只认 tl，注册表写法不同名时
-      // 探针静默不 seek——两帧同为 t=0 会让比值恒 1、把空窗判成 OK（漏判而非误杀）。
-      var driver = (typeof tl !== 'undefined' && tl && tl.pause) ? tl : null;
-      if (!driver) {
-        var reg = window.__timelines || {};
-        var ks = Object.keys(reg).filter(function (k) { return reg[k] && reg[k].pause; });
-        if (ks.length === 1) driver = reg[ks[0]];
-      }
-      if (driver) {
+  function detectDriver() {
+    var m = location.search.match(/t=([0-9.]+)/);
+    var t = m ? parseFloat(m[1]) : 0;
+    // 驱动源两腿：全局 tl（本仓 69/69 项目都有），取不到则回退渲染器真正驱动的
+    // window.__timelines 注册表（唯一条目）。旧实现只认 tl，注册表写法不同名时
+    // 探针静默不 seek——两帧同为 t=0 会让比值恒 1、把空窗判成 OK（漏判而非误杀）。
+    var driver = (typeof tl !== 'undefined' && tl && tl.pause && tl.seek) ? tl : null;
+    if (!driver) {
+      var reg = window.__timelines || {};
+      var ks = Object.keys(reg).filter(function (k) { return reg[k] && reg[k].pause && reg[k].seek; });
+      if (ks.length === 1) driver = reg[ks[0]];
+    }
+    var driverState = 'no_driver';
+    if (driver) {
+      try {
         driver.pause();
         driver.seek(t, false);
         if (typeof gsap !== 'undefined') gsap.ticker.tick();
+        driverState = 'ok';
+      } catch (e) {
+        driverState = 'seek_error';
       }
+    } else if (typeof tl !== 'undefined' && tl && tl.pause) {
+      driverState = 'seek_error';
+    }
+    document.documentElement.setAttribute('data-cvp-driver', driverState);
+    return driverState;
+  }
+  // 同步先写一次（--dump-dom 不保证跑到 rAF），再补两帧供后注册驱动的页面刷新读数
+  detectDriver();
+  requestAnimationFrame(function () {
+    requestAnimationFrame(function () {
+      detectDriver();
       window.__ready = true;
     });
   });
@@ -224,22 +446,262 @@ def make_probe(html_src: Path, work: Path):
     return probe, missing
 
 
-def shoot(chrome: Path, probe: Path, t: float, out: Path):
+def shoot(chrome: Path, probe: Path, t: float, out: Path, size):
+    """单帧 seek 截图。`size` 必填且无默认值——给默认即等于把视口错配写回缺省形制。"""
     if out.exists():
         out.unlink()
+    w, h = size
     cmd = [
         str(chrome), "--headless=new", "--disable-gpu", "--no-sandbox",
         f"--user-data-dir={out.parent / 'profile'}",
-        "--hide-scrollbars", "--window-size=1920,1080",
+        "--hide-scrollbars", f"--window-size={w},{h}",
         "--virtual-time-budget=8000", "--force-device-scale-factor=1",
         f"--screenshot={out}",
         probe.as_uri() + f"?t={t}",
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=180)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=180)
+    except subprocess.TimeoutExpired as e:
+        # 2026-12-04 复盘实测：竖屏视口第二轮 s9 截图挂满 180s，TimeoutExpired 既非
+        # RuntimeError 亦非 OSError，逃过调用点的 (RuntimeError, OSError) 处理，工具以
+        # traceback 退出码 1 收场——而 1 在本工具词汇里＝"有场景判为空窗"，等于把
+        # "没测成"报成"测出问题"。归入既有 UNTESTED 出口（退出码 2）。
+        tail = (e.stderr or e.output or b"")[-300:]
+        if isinstance(tail, (bytes, bytearray)):
+            tail = tail.decode("utf-8", "replace")
+        raise RuntimeError(
+            f"截图超时 t={t}（180s，视口 {w}x{h}）：Chrome 未按时刻出图 {tail}") from e
     if not out.exists():
         raise RuntimeError(
             f"截图失败 t={t}（退出码 {r.returncode}）：{(r.stderr or r.stdout)[-500:]}")
+
+
+SESSION_CAPTURE_TIMEOUT = 900
+
+
+def session_capture_timeout(n_jobs):
+    """单会话取证超时预算：按时刻数线性给出，并以既有 900s 上限封顶（与 runner 外层单源）。"""
+    return min(SESSION_CAPTURE_TIMEOUT, max(180, 60 + 10 * int(n_jobs)))
+
+
+def capture_jobs(chrome: Path, probe: Path, jobs, size):
+    """同一受控浏览器会话内完成多时刻截图（A4）。
+
+    旧 `shoot()` 每个时刻起一次 Chrome 进程（场头 108 帧＝108 次启动）。本腿把
+    [(t, out_path), ...] 交给 cvp_session_capture.js：一个浏览器会话内逐时刻
+    **重新导航** probe.html?t=<t>（等价旧路径的每次新文档：状态复位、场景不串状态），
+    等 `window.__ready`、字体与图片就绪后截图；视口/探针/采样点与旧路径同源。
+    返回取数计数；puppeteer 不可用时回退旧逐帧路径并如实记 mode=legacy_fallback。
+    """
+    jobs = [(float(t), Path(out)) for t, out in jobs]
+    if not jobs:
+        return {"browser_launches": 0, "samples": 0, "session_mode": "empty"}
+    node = shutil.which("node")
+    if not node:
+        for t, out in jobs:
+            shoot(chrome, probe, t, out, size)
+        return {"browser_launches": len(jobs), "samples": len(jobs),
+                "session_mode": "legacy_fallback_no_node"}
+    helper = Path(__file__).resolve().parent / "cvp_session_capture.js"
+    if not helper.is_file():
+        for t, out in jobs:
+            shoot(chrome, probe, t, out, size)
+        return {"browser_launches": len(jobs), "samples": len(jobs),
+                "session_mode": "legacy_fallback_no_helper"}
+    spec = {"chrome": str(chrome), "probe": str(probe),
+            "size": [int(size[0]), int(size[1])],
+            "jobs": [{"t": t, "out": str(out)} for t, out in jobs]}
+    spec_path = Path(probe).parent / "_cvp_session_jobs.json"
+    spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+    timeout = session_capture_timeout(len(jobs))
+    try:
+        r = subprocess.run(
+            [node, str(helper), str(spec_path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(
+            f"单会话截图超时（{timeout}s，{len(jobs)} 时刻，视口 {size[0]}x{size[1]}）") from e
+    if r.returncode == 3:
+        for t, out in jobs:
+            shoot(chrome, probe, t, out, size)
+        return {"browser_launches": len(jobs), "samples": len(jobs),
+                "session_mode": "legacy_fallback_no_puppeteer"}
+    if r.returncode != 0:
+        tail = ((r.stderr or r.stdout or "").strip().splitlines() or [""])[-1][:300]
+        raise RuntimeError(
+            f"单会话截图失败（退出码 {r.returncode}）：{tail}")
+    stats = {}
+    for line in reversed((r.stdout or "").strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                stats = json.loads(line)
+                break
+            except json.JSONDecodeError:
+                continue
+    missing = [str(out) for _t, out in jobs if not out.exists()]
+    if missing or not isinstance(stats, dict):
+        raise RuntimeError(
+            f"单会话截图产物缺失 {len(missing)} 项（首项 {missing[0] if missing else 'n/a'}）")
+    return {"browser_launches": int(stats.get("launches", 1)),
+            "samples": int(stats.get("samples", len(jobs))),
+            "session_mode": stats.get("mode", "session")}
+
+
+def _frame_jobs_for_scene(sid, start, dur, work, size):
+    early_t = start + min(7.5, dur * 0.45)
+    late_t = start + dur * 0.85
+    return [(early_t, work / f"{sid}_early.png"),
+            (late_t, work / f"{sid}_late.png")]
+
+
+def _frame_jobs_for_boundary(sid, start, work, total):
+    return [(t, work / f"{sid}_b{int(round(t * 1000)):07d}.png")
+            for t in boundary_window(start, total)]
+
+
+def _frame_jobs_for_head(sid, start, work, total):
+    return [(t, work / f"{sid}_h{int(round(t * 1000)):07d}.png")
+            for t in head_window(start, total)]
+
+
+# ── 观察证据身份（A4 重试复用）────────────────────────────────────────────
+# 复用只在「同一输入身份」下成立：HTML 字节、实测时间、实际素材、画布、相关判据、
+# 浏览器/驱动及必要环境条件任一项变化即令 digest 变化；取数失败/未测不得写入复用缓存。
+_IDENTITY_CRITERIA = {
+    "vacuum_precheck": ("content_vacuum_precheck.py", "visual_boundary_check.py",
+                        "cvp_session_capture.js"),
+    "vacuum_heads": ("content_vacuum_precheck.py", "visual_boundary_check.py",
+                     "cvp_session_capture.js"),
+    "presence": ("presence_check.py", "content_vacuum_precheck.py",
+                 "_gsap_time_utils.py", "_gate_status.py",
+                 "visual_boundary_check.py"),
+}
+
+
+def _file_sha256(path):
+    try:
+        p = Path(path)
+        return {"sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                "bytes": p.stat().st_size}
+    except OSError:
+        return {"missing": True}
+
+
+def _browser_identity(chrome=None):
+    p = None
+    if chrome:
+        p = Path(chrome)
+    else:
+        for cand in CHROME_CANDIDATES:
+            if Path(cand).exists():
+                p = Path(cand)
+                break
+    if p is None or not p.exists():
+        return {"path": str(p) if p is not None else None, "missing": True}
+    try:
+        st = p.stat()
+        return {"path": str(p), "size": st.st_size, "mtime_ns": int(st.st_mtime_ns)}
+    except OSError:
+        return {"path": str(p), "missing": True}
+
+
+def _driver_identity():
+    node = shutil.which("node")
+    node_sig = {"path": node}
+    if node:
+        try:
+            st = Path(node).stat()
+            node_sig.update({"size": st.st_size, "mtime_ns": int(st.st_mtime_ns)})
+        except OSError:
+            pass
+    pkg_versions = {}
+    candidates = []
+    node_path = os.environ.get("NODE_PATH")
+    if node_path:
+        for entry in node_path.split(os.pathsep):
+            if entry:
+                candidates.append(Path(entry) / "puppeteer-core" / "package.json")
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "npm" / "node_modules" / "hyperframes" /
+                          "node_modules" / "puppeteer-core" / "package.json")
+    home = os.environ.get("USERPROFILE") or os.environ.get("HOME")
+    if home:
+        candidates.append(Path(home) / "node_modules" / "puppeteer-core" / "package.json")
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                pkg_versions[str(cand)] = {
+                    "version": data.get("version"),
+                    "sha256": hashlib.sha256(cand.read_bytes()).hexdigest()}
+        except (OSError, json.JSONDecodeError):
+            continue
+    return {"node": node_sig, "puppeteer_core": pkg_versions}
+
+
+def observation_identity(kind, html_src, criteria_dir=None, chrome=None):
+    """观察证据输入身份 → {digest, kind, html_sha256, timing, canvas, assets, criteria, browser, driver}。
+
+    绝不抛异常：每腿取数失败各自记 missing/error，身份仍可比较（不匹配即不复用）。
+    """
+    html_src = Path(html_src)
+    crit_dir = Path(criteria_dir) if criteria_dir is not None else Path(SCRIPT_DIR)
+    html_bytes = b""
+    try:
+        html_bytes = html_src.read_bytes()
+    except OSError:
+        pass
+    html_sha = hashlib.sha256(html_bytes).hexdigest() if html_bytes else "missing"
+    html_text = html_bytes.decode("utf-8", errors="replace") if html_bytes else ""
+    timing = {}
+    try:
+        ordered, starts = scene_starts(html_text)
+        timing = {"order": ordered, "starts": starts,
+                  "duration": composition_duration(html_text)}
+    except Exception as e:  # noqa: BLE001
+        timing = {"error": str(e)[:120]}
+    try:
+        w, h, vsrc = composition_size(html_text)
+        canvas = {"w": w, "h": h, "source": vsrc}
+    except Exception as e:  # noqa: BLE001
+        canvas = {"error": str(e)[:120]}
+    assets = []
+    try:
+        for ref in relative_asset_refs(html_text):
+            project = html_src.parent.resolve()
+            fp = (project / ref).resolve()
+            try:
+                fp.relative_to(project)
+            except ValueError:
+                assets.append({"ref": ref, "missing": True})
+                continue
+            if not fp.is_file():
+                assets.append({"ref": ref, "missing": True})
+            else:
+                assets.append({"ref": ref,
+                               "sha256": hashlib.sha256(fp.read_bytes()).hexdigest()})
+    except Exception as e:  # noqa: BLE001
+        assets = [{"error": str(e)[:120]}]
+    criteria = {name: _file_sha256(crit_dir / name)
+                for name in _IDENTITY_CRITERIA.get(kind, ())}
+    payload = {
+        "kind": kind,
+        "html_sha256": html_sha,
+        "timing": timing,
+        "canvas": canvas,
+        "assets": assets,
+        "criteria": criteria,
+        "browser": _browser_identity(chrome),
+        "driver": _driver_identity(),
+    }
+    digest = hashlib.sha256(json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+    return {"digest": digest, **payload}
 
 
 def lit_bands(image_path, h):
@@ -266,13 +728,14 @@ def lit_bands(image_path, h):
     return out
 
 
-def probe_scene(chrome, probe, sid, start, dur, work, verbose):
+def probe_scene(chrome, probe, sid, start, dur, work, verbose, size, pre_captured=None):
     early_t = start + min(7.5, dur * 0.45)
     late_t = start + dur * 0.85
     cov = {}
     for label, t in (("early", early_t), ("late", late_t)):
         img = work / f"{sid}_{label}.png"
-        shoot(chrome, probe, t, img)
+        if pre_captured is None or str(img) not in pre_captured:
+            shoot(chrome, probe, t, img, size)
         cov[label] = vbc.measure_content_coverage(img)
         if verbose:
             print(f"    {label} @{t - start:.1f}s cov={cov[label]:.3f} "
@@ -359,12 +822,13 @@ def boundary_window(start: float, total=None):
     return out
 
 
-def probe_boundary(chrome, probe, sid, start, work, total, verbose):
+def probe_boundary(chrome, probe, sid, start, work, total, verbose, size, pre_captured=None):
     """一场起点的窗内逐帧占用读数 → 该边界行（纯平帧按**原始** cover 判 0，不取舍入值）。"""
     frames = []
     for t in boundary_window(start, total):
         img = work / f"{sid}_b{int(round(t * 1000)):07d}.png"
-        shoot(chrome, probe, t, img)
+        if pre_captured is None or str(img) not in pre_captured:
+            shoot(chrome, probe, t, img, size)
         raw = vbc.measure_content_coverage(img)
         frames.append((round(t, 2), raw))
         if verbose:
@@ -434,21 +898,44 @@ def run_boundaries(html_src: Path, verbose: bool):
     try:
         chrome = find_chrome()
         probe, missing = make_probe(html_src, work)
+        w, h, vsrc = composition_size(html_text)
         print(f"场边界零渲染采样（观测面，不设门禁）: {html_src.parent.name}")
+        print(format_viewport_note(w, h, vsrc))
         print(f"  {format_boundary_window()}")
         if missing:
             print(f"  ⚠ HTML 引用了但未能带入工作目录的资源 {len(missing)} 项 -> "
                   + ", ".join(missing[:8])
                   + ("…" if len(missing) > 8 else "")
                   + "（该边界占用仍会偏低，属被测件引用问题）")
-        rows = [probe_boundary(chrome, probe, sid, starts[sid], work, total, verbose)
+        driver_state = read_driver_status(chrome, probe, work, (w, h))
+        if driver_state != DRIVER_OK:
+            raise RuntimeError(
+                f"时间轴不可驱动（状态={driver_state}）：{driver_status_reason(driver_state)}"
+                "——边界帧未被 seek，无从观测")
+        jobs = []
+        for sid in ordered:
+            jobs.extend(_frame_jobs_for_boundary(sid, starts[sid], work, total))
+        cap = capture_jobs(chrome, probe, jobs, (w, h))
+        pre_captured = {str(p) for _t, p in jobs}
+        rows = [probe_boundary(chrome, probe, sid, starts[sid], work, total, verbose,
+                               (w, h), pre_captured=pre_captured)
                 for sid in ordered]
+        _ = cap
     except (RuntimeError, OSError) as e:
         print(f"UNTESTED: {e}", file=sys.stderr)
         return 2
     finally:
         shutil.rmtree(work, ignore_errors=True)
     code, lines = summarize_boundaries(rows)
+    gate_reasons = []
+    if not viewport_confirmed(vsrc):
+        gate_reasons.append(f"画布尺寸未确认（来源：{vsrc}），按 {w}x{h} 回落视口采样")
+    if missing:
+        gate_reasons.append("引用素材无法定位 " + str(len(missing)) + " 项 -> "
+                            + ", ".join(missing[:8]) + ("…" if len(missing) > 8 else ""))
+    if gate_reasons:
+        code = 2
+        lines = [f"UNTESTED: {'；'.join(gate_reasons)}——边界读数不得读成已验证（观测未完成）"]
     for line in lines:
         print(line)
     return code
@@ -515,12 +1002,13 @@ def head_window(start: float, total=None):
     return out
 
 
-def probe_head(chrome, probe, sid, start, work, total, verbose):
+def probe_head(chrome, probe, sid, start, work, total, verbose, size, pre_captured=None):
     """一场起点的场头窗内逐帧占用读数 → 该场行（min 与 +1.0s 读数同源）。"""
     frames = []
     for t in head_window(start, total):
         img = work / f"{sid}_h{int(round(t * 1000)):07d}.png"
-        shoot(chrome, probe, t, img)
+        if pre_captured is None or str(img) not in pre_captured:
+            shoot(chrome, probe, t, img, size)
         raw = vbc.measure_content_coverage(img)
         frames.append((round(t, 2), raw))
         if verbose:
@@ -629,28 +1117,74 @@ def run_heads(html_src: Path, verbose: bool, as_json: bool = False):
     if work.exists():
         shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
+    stats = {"browser_launches": 0, "samples": 0, "session_mode": None}
     try:
         chrome = find_chrome()
         probe, missing = make_probe(html_src, work)
+        w, h, vsrc = composition_size(html_text)
         print(f"场头低占用零渲染采样（描述面，不设门禁）: {html_src.parent.name}")
+        print(format_viewport_note(w, h, vsrc))
         print(f"  {format_head_window()}")
         if missing:
             print(f"  ⚠ HTML 引用了但未能带入工作目录的资源 {len(missing)} 项 -> "
                   + ", ".join(missing[:8])
                   + ("…" if len(missing) > 8 else "")
                   + "（该场头占用仍会偏低，属被测件引用问题）")
-        rows = [probe_head(chrome, probe, sid, starts[sid], work, total, verbose)
+        driver_state = read_driver_status(chrome, probe, work, (w, h))
+        if driver_state != DRIVER_OK:
+            raise RuntimeError(
+                f"时间轴不可驱动（状态={driver_state}）：{driver_status_reason(driver_state)}"
+                "——场头帧未被 seek，无从观测")
+        stats["browser_launches"] += 1  # read_driver_status 的 --dump-dom 进程
+        jobs = []
+        for sid in ordered:
+            jobs.extend(_frame_jobs_for_head(sid, starts[sid], work, total))
+        cap = capture_jobs(chrome, probe, jobs, (w, h))
+        stats["browser_launches"] += int(cap.get("browser_launches", 0))
+        stats["samples"] += int(cap.get("samples", 0))
+        stats["session_mode"] = cap.get("session_mode")
+        pre_captured = {str(p) for _t, p in jobs}
+        rows = [probe_head(chrome, probe, sid, starts[sid], work, total, verbose,
+                           (w, h), pre_captured=pre_captured)
                 for sid in ordered]
     except (RuntimeError, OSError) as e:
         return head_untested(str(e), as_json, len(ordered))
     finally:
         shutil.rmtree(work, ignore_errors=True)
     code, lines, data = summarize_heads(rows)
+    data["viewport"] = [w, h]
+    data["viewport_source"] = vsrc
+    data["browser_launches"] = stats["browser_launches"]
+    data["samples"] = stats["samples"]
+    data["session_mode"] = stats["session_mode"]
+    gate_reasons = []
+    if not viewport_confirmed(vsrc):
+        gate_reasons.append(f"画布尺寸未确认（来源：{vsrc}），按 {w}x{h} 回落视口采样")
+    if missing:
+        gate_reasons.append("引用素材无法定位 " + str(len(missing)) + " 项 -> "
+                            + ", ".join(missing[:8]) + ("…" if len(missing) > 8 else ""))
+    if gate_reasons:
+        code = 2
+        data["status"] = "UNTESTED"
+        data["reason"] = "；".join(gate_reasons) + "，不得读成已验证"
+        lines = [format_head_lines(data)[0],
+                 f"[VACUUM-HEAD] ⚠ {'；'.join(gate_reasons)}——该读数不可信"]
     for line in lines:
         print(line)
     if as_json:
         print(json.dumps(data, ensure_ascii=False))
     return code
+
+
+def _write_stats_json(path, stats):
+    if not path:
+        return
+    try:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(stats, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def main():
@@ -665,6 +1199,8 @@ def main():
                     help="场头低占用描述面（场起点后 0~4s；不设门禁；忽略场景清单参数）")
     ap.add_argument("--json", action="store_true",
                     help="--heads 末尾追加机器可读 JSON（供 pipeline_runner 消费）")
+    ap.add_argument("--stats-json", default=None,
+                    help="把本次取数计数（浏览器启动/采样/会话模式）写入指定 JSON")
     args = ap.parse_args()
 
     html_src = Path(args.html).resolve()
@@ -700,31 +1236,75 @@ def main():
             print("UNTESTED: T 块未给出任何场景窗口，无从裁定", file=sys.stderr)
             return 2
     total_scenes = len(triples) + len(not_applicable) + len(untested)
+    w, h, vsrc = viewport_for(html_src)
 
     work = BASE_DIR / f"run_{html_src.parent.name}"
     if work.exists():
         shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
+    stats = {"browser_launches": 0, "samples": 0, "session_mode": None}
     try:
         chrome = find_chrome()
         probe, missing = make_probe(html_src, work)
         print(f"content_vacuum 预判（零渲染，判据与 visual_boundary_check 同源）: {html_src.parent.name}")
+        print(format_viewport_note(w, h, vsrc))
         if missing:
             print(f"  ⚠ HTML 引用了但未能带入工作目录的资源 {len(missing)} 项 -> "
                   + ", ".join(missing[:8])
                   + ("…" if len(missing) > 8 else "")
                   + "（该场覆盖率仍会偏低，属被测件引用问题，不因此判空窗）")
+        driver_state = read_driver_status(chrome, probe, work, (w, h))
+        if driver_state != DRIVER_OK:
+            raise RuntimeError(
+                f"时间轴不可驱动（状态={driver_state}）：{driver_status_reason(driver_state)}"
+                "——探针未真正 seek 到采样时刻，不得读成已验证")
+        stats["browser_launches"] += 1  # read_driver_status 的 --dump-dom 进程
         for sid, reason in untested:
             print(f"  {sid:6s} 无从推导窗口 -> UNTESTED（{reason}）")
-        results = [probe_scene(chrome, probe, sid, s, d, work, not args.quiet)
+        jobs = []
+        for sid, s, d in triples:
+            jobs.extend(_frame_jobs_for_scene(sid, s, d, work, (w, h)))
+        cap = capture_jobs(chrome, probe, jobs, (w, h))
+        stats["browser_launches"] += int(cap.get("browser_launches", 0))
+        stats["samples"] += int(cap.get("samples", 0))
+        stats["session_mode"] = cap.get("session_mode")
+        pre_captured = {str(p) for _t, p in jobs}
+        results = [probe_scene(chrome, probe, sid, s, d, work, not args.quiet, (w, h),
+                               pre_captured=pre_captured)
                    for sid, s, d in triples]
     except (RuntimeError, OSError) as e:
+        _write_stats_json(args.stats_json, stats)
         print(f"UNTESTED: {e}", file=sys.stderr)
         return 2
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    _write_stats_json(args.stats_json, stats)
 
     code, lines = summarize(results, not_applicable, untested, total_scenes)
+    if not viewport_confirmed(vsrc):
+        if code == 1:
+            lines.insert(0, f"视口来源：{vsrc}，按 {w}x{h} 回落视口采样——"
+                            "已测 FAIL 优先保留，不因尺寸/素材未确认降级")
+        else:
+            code = 2
+            lines = [f"UNTESTED: 画布尺寸未确认（来源：{vsrc}），按 {w}x{h} 回落视口采样；"
+                     "不得按回落画布得出 PASS（竖屏件该读数不可信）"]
+    else:
+        lines.insert(0, f"视口来源：{vsrc}，按画布实测 {w}x{h} 采样")
+    if missing:
+        miss_note = ("引用素材无法定位 " + str(len(missing)) + " 项 -> "
+                     + ", ".join(missing[:8]) + ("…" if len(missing) > 8 else ""))
+        if code == 1:
+            if viewport_confirmed(vsrc):
+                lines.insert(1, f"⚠ {miss_note}——已测 FAIL 优先保留，"
+                                "不因尺寸/素材未确认降级")
+        else:
+            code = 2
+            if viewport_confirmed(vsrc):
+                lines = [f"UNTESTED: {miss_note}；引用素材无法定位时覆盖率读数不得读成 PASS"]
+            else:
+                lines = [f"UNTESTED: 画布尺寸未确认（来源：{vsrc}），按 {w}x{h} 回落视口采样；"
+                         f"{miss_note}；不得按未确认读数得出 PASS"]
     for line in lines:
         print(line)
     return code

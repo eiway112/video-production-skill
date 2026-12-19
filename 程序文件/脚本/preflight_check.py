@@ -878,11 +878,10 @@ def check_cue_declarations(html_path: Path, cfg: dict, r: PreflightResult):
     对应元素永远不会亮——"少一个动画"在成片上只能靠人眼事后发现，属渲染前必须拦下的
     形态（与 `bgm_source`／`narration_source` 的"指针找不到即报错、禁止静默回退"同判据）。
 
-    本函数只裁预检面能裁的那一半：声明有无归属、词是否出现在**该场旁白**里。
-    绝对时刻要等 ASR 字符流存在才能算，归 timeline 步的
-    `cue_resolve.resolve_and_apply` 裁定（同一链、同一扫描函数）。两处各写一份正则
-    即两套语法，改了一处另一处照常"读不到"而不报错（A06 同族），故扫描与归一化
-    的唯一持有者在 `cue_resolve`，这里只调它。
+    本函数只裁预检面能裁的那一半：声明有无归属、词是否出现在**该场旁白**里，
+    以及 CUE-MAP 是否会被后续脚本或条件块中的全局初始化清空。绝对时刻要等 ASR 字符流存在才能算，
+    归 timeline 步的 `cue_resolve.resolve_and_apply` 裁定；元素揭示与 CUE 的运行时先后
+    归预览期 `cue_reveal_sync` 裁定（同一链、同一扫描函数）。
 
     fail-closed 三向：旁白面整体读不回 / 该场无旁白文本 / 词不在旁白里，一律 ERROR。
     方向按 brief §2.3 记为偏离原案（原案写 UNTESTED）：预检是渲染前的阻断位点，
@@ -903,10 +902,17 @@ def check_cue_declarations(html_path: Path, cfg: dict, r: PreflightResult):
                check_id="cue_declaration")
         return
 
-    decls = _cr.scan_cue_declarations(html_path.read_text(encoding='utf-8'))
+    html_content = html_path.read_text(encoding='utf-8')
+    decls = _cr.scan_cue_declarations(html_content)
     if not decls:
         # 无声明是合法常态（本项目不走词级动画），记 OK 留正证据而非"无记录"
         r.ok("无词级 cue 声明（0 条）", check_id="cue_declaration")
+        return
+
+    overwrite_problems = _cr.find_cue_map_overwrites(html_content)
+    for problem in overwrite_problems:
+        r.error(problem, check_id="cue_declaration")
+    if overwrite_problems:
         return
 
     # 旁白面：narration_source 已由 check_json_config 解析进 cfg['scenes']（单一权威源），
@@ -933,22 +939,39 @@ def check_cue_declarations(html_path: Path, cfg: dict, r: PreflightResult):
             r.error(_cr.format_declaration_error(d), check_id="cue_declaration")
             problems += 1
             continue
+        action = d.get("action")
+        if action not in (None, "") and action not in _cr.CUE_ACTIONS:
+            r.error(f"场景 {d['scene_id']} 的 cue 声明「{d['cue']}」的 data-cue-action"
+                    f"「{action}」不在支持集合 {list(_cr.CUE_ACTIONS)}",
+                    check_id="cue_declaration")
+            problems += 1
+            continue
         cue_norm = _cr.normalize(d["cue"])
         if not cue_norm:
             r.error(f"场景 {d['scene_id']} 的 cue 声明「{d['cue']}」归一化后没有发音字符，"
                     "无从在任何字符流里定位", check_id="cue_declaration")
             problems += 1
             continue
+        match_phrase = d.get("match")
+        if match_phrase is not None and not _cr.normalize(match_phrase):
+            r.error(f"场景 {d['scene_id']} 的 cue 声明「{d['cue']}」的 data-cue-match"
+                    " 归一化后没有发音字符，无从在任何字符流里定位",
+                    check_id="cue_declaration")
+            problems += 1
+            continue
+        match_norm = (_cr.normalize(match_phrase) if match_phrase is not None else cue_norm)
         nar_norm = _cr.normalize(nar_by_scene.get(_cr.normalize_scene_id(d["scene_id"]), ""))
         if not nar_norm:
             r.error(f"场景 {d['scene_id']} 声明了 cue「{d['cue']}」，但该场在旁白源里没有文本"
                     "（cover 场本就无旁白），词无从定位", check_id="cue_declaration")
             problems += 1
             continue
-        if cue_norm not in nar_norm:
-            r.error(f"场景 {d['scene_id']} 的 cue 声明「{d['cue']}」不在该场旁白里——这条 cue "
-                    "永远不会亮（改成旁白中的实际词，或删除该声明；注意旁白按规范用阿拉伯数字，"
-                    "「三大支柱」对不上「3 大支柱」）", check_id="cue_declaration")
+        if match_norm not in nar_norm:
+            shown = (f"匹配片段「{match_phrase}」" if match_phrase is not None
+                     and match_phrase != d["cue"] else "")
+            r.error(f"场景 {d['scene_id']} 的 cue 声明「{d['cue']}」{shown}不在该场旁白里——"
+                    "这条 cue 永远不会亮（改成旁白中的实际词，或删除该声明；注意旁白按规范用"
+                    "阿拉伯数字，「三大支柱」对不上「3 大支柱」）", check_id="cue_declaration")
             problems += 1
 
     if problems == 0:
@@ -956,8 +979,7 @@ def check_cue_declarations(html_path: Path, cfg: dict, r: PreflightResult):
         # 消费面只报不拦（2026-10-21 审计批）：声明可定位 ≠ 画面读了它。
         # 读不到 CUE-MAP（首次项目）时不报——timeline 尚未写入，无从判定。
         try:
-            _unconsumed, _wrapper, _has_map = _cue_unconsumed_keys(
-                html_path.read_text(encoding="utf-8"))
+            _unconsumed, _wrapper, _has_map = _cue_unconsumed_keys(html_content)
         except OSError:
             _unconsumed, _wrapper, _has_map = [], False, False
         if _has_map and not _wrapper and _unconsumed:
@@ -3818,6 +3840,98 @@ def summarize_history_logs(html_project: str, current_mode: str):
     print("-" * 60)
 
 
+_PROJECT_IDENTITY_CHECK = "project_identity"
+
+
+def _find_config_file(config_arg: str):
+    for subdir in ("", "pipelines", "openmontage", "system"):
+        candidate = CONFIG_BASE / subdir / config_arg if subdir else CONFIG_BASE / config_arg
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _configs_declaring_html_project(html_project: str):
+    hits = []
+    if not CONFIG_BASE.is_dir():
+        return hits
+    for p in sorted(CONFIG_BASE.rglob("*.json")):
+        if p.name.endswith(".bak.json") or p.name.endswith(".hash"):
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        paths = data.get("paths") if isinstance(data, dict) else None
+        declared = paths.get("html_project") if isinstance(paths, dict) else None
+        if isinstance(declared, str) and declared.strip() == html_project:
+            hits.append(p)
+    return hits
+
+
+def _resolve_project_identity(args, r):
+    """F6 项目身份前置解析 → (config_path, html_project)；失败记恰一条 ERROR 返回 None。"""
+    if args.config:
+        config_path = _find_config_file(args.config)
+        if config_path is None:
+            r.error(f"Config file not found: {CONFIG_BASE / args.config}"
+                    "（不回落到任何默认配置）", check_id=_PROJECT_IDENTITY_CHECK)
+            return None
+    else:
+        config_path = None
+
+    declared_html = None
+    if config_path is not None:
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError) as e:
+            r.error(f"Config unreadable: {config_path}（{e}）——项目身份无从确认",
+                    check_id=_PROJECT_IDENTITY_CHECK)
+            return None
+        paths = cfg.get("paths") if isinstance(cfg, dict) else None
+        declared = paths.get("html_project") if isinstance(paths, dict) else None
+        if isinstance(declared, str) and declared.strip():
+            declared_html = declared.strip()
+
+    if config_path is not None and args.html:
+        if declared_html is None:
+            r.error(f"配置未声明 paths.html_project，无法确认项目身份："
+                    f"config={config_path}, --html={args.html}",
+                    check_id=_PROJECT_IDENTITY_CHECK)
+            return None
+        if declared_html != args.html:
+            r.error(f"项目身份冲突：--html={args.html} 与 config 声明的 "
+                    f"paths.html_project={declared_html} 不一致（config={config_path}）",
+                    check_id=_PROJECT_IDENTITY_CHECK)
+            return None
+        return config_path, args.html
+
+    if config_path is not None:
+        if declared_html is None:
+            r.error(f"配置未声明 paths.html_project，无法唯一确定项目：config={config_path}"
+                    "（须显式传 --html）", check_id=_PROJECT_IDENTITY_CHECK)
+            return None
+        return config_path, declared_html
+
+    if args.html:
+        hits = _configs_declaring_html_project(args.html)
+        if not hits:
+            r.error(f"--html={args.html} 找不到声明该 paths.html_project 的 config；"
+                    "请显式传 --config", check_id=_PROJECT_IDENTITY_CHECK)
+            return None
+        if len(hits) > 1:
+            r.error(f"--html={args.html} 匹配到 {len(hits)} 份 config（歧义）："
+                    + ", ".join(str(h) for h in hits) + "；请显式传 --config 指定",
+                    check_id=_PROJECT_IDENTITY_CHECK)
+            return None
+        return hits[0], args.html
+
+    r.error("未指定 --config 或 --html，无法确定项目身份（不回落到任何默认业务项目）",
+            check_id=_PROJECT_IDENTITY_CHECK)
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description="Pre-render validation gate")
     parser.add_argument("--config", default=None, help="Config file name (e.g. hotel_pw_enhance.json)")
@@ -3827,54 +3941,40 @@ def main():
                              "'render' (hard-block, for SampleQA/FinalRender). Default: render")
     args = parser.parse_args()
 
-    # 第1步：先查找并加载config文件，从中提取html_project
-    config_path = None
-    if args.config:
-        for subdir in ("", "pipelines", "openmontage", "system"):
-            candidate = CONFIG_BASE / subdir / args.config if subdir else CONFIG_BASE / args.config
-            if candidate.exists():
-                config_path = candidate
-                break
-    
-    # 第2步：从配置中读取html_project作为默认值
-    config_html_project = None
-    if config_path and config_path.exists():
-        try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                cfg = json.load(f)
-                config_html_project = cfg.get('paths', {}).get('html_project')
-        except (json.JSONDecodeError, ValueError):
-            pass
-    
-    # 第3步：确定最终使用的HTML项目
-    # 优先级：命令行 > 配置文件 > 硬编码默认值
-    if args.html is None:
-        if config_html_project:
-            args.html = config_html_project
-        else:
-            args.html = "hotel-partition-wall"  # 最后的硬编码默认值
-    
-    # 第4步：如果还没有config_path，尝试用args.config查找
-    if config_path is None and args.config is None:
-        args.config = "hotel_pw_enhance.json"  # 硬编码默认值
-        for subdir in ("", "pipelines", "openmontage", "system"):
-            candidate = CONFIG_BASE / subdir / args.config if subdir else CONFIG_BASE / args.config
-            if candidate.exists():
-                config_path = candidate
-                break
-    elif config_path is None and args.config:
-        for subdir in ("", "pipelines", "openmontage", "system"):
-            candidate = CONFIG_BASE / subdir / args.config if subdir else CONFIG_BASE / args.config
-            if candidate.exists():
-                config_path = candidate
-                break
-        if config_path is None:
-            config_path = CONFIG_BASE / args.config  # For error message
-
     # 受管目录名校验（2026-10-15 消费者侧根因修复，2026-10-16 回灌）：--html 带路径
     # 会穿透 HTML_BASE 拼接读到嵌套/错误位置，口径同 pipeline_runner
     args.html = _script_env.validate_managed_name(
         args.html, "--html", source="preflight_check") or args.html
+
+    # F6 项目身份前置解析：在运行任何 check_* 之前唯一确定 (config, html)。
+    # 找不到 / 歧义 / 冲突即单条错误 exit 4，不回落任何默认业务项目。
+    r = PreflightResult(mode=args.mode)
+    _identity = _resolve_project_identity(args, r)
+    if _identity is None:
+        _now = datetime.now()
+        _forensic_sub = _script_env.load_forensic_rules()["forensic_subdir"]
+        _log_dir = _script_env.TEMP_BASE / _forensic_sub / _now.strftime('%Y%m%d')
+        _log_path = _log_dir / f"preflight_{args.mode}_{_now.strftime('%Y%m%d_%H%M%S')}.json"
+        r.write_log(_log_path,
+                    config_name=(Path(args.config).name if args.config else ""),
+                    html_project=args.html or "")
+        print(f"RESULT: FAIL ({len(r.errors)} error(s), {len(r.warnings)} warning(s))")
+        print("\nErrors:")
+        for _e in r.errors:
+            print(f"  ✗ {_e}")
+        print("\nDO NOT RENDER. Fix the errors above first.")
+        result = Result.failure(
+            code=EXIT_CODE.GATE_FAILURE,
+            message=f"Preflight check failed ({len(r.errors)} errors)",
+            data={"log_file": str(_log_path), "mode": args.mode,
+                  "errors_count": len(r.errors),
+                  "warnings_count": len(r.warnings),
+                  "errors": r.errors[:5]})
+        result.print_to_stdout()
+        sys.exit(result.code)
+
+    config_path, _resolved_html = _identity
+    args.html = _resolved_html
     html_path = HTML_BASE / args.html / "index.html"
 
     print("=" * 60)
@@ -3886,8 +3986,6 @@ def main():
 
     # Surface historical context — every run sees recent history
     summarize_history_logs(args.html or "", args.mode)
-
-    r = PreflightResult(mode=args.mode)
 
     # Pre-load config for production readiness check (formal validation in check_json_config)
     pre_cfg = {}

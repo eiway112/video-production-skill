@@ -82,7 +82,17 @@ def resolve_cue_block(html_content, tts_dir):
       3) 绝不在此处重新对齐：句级与字符级时刻必须取自同一次对齐输出，而实测对齐读数随
          计算线程环境移动（±0.02~0.42s），自跑即让 cue 脱离已交付字幕的时间基准。
     """
-    return cue_resolve.resolve_and_apply(html_content, load_cue_time_source(tts_dir))
+    src = load_cue_time_source(tts_dir)
+    html_new, changed, problems, census_lines = cue_resolve.resolve_and_apply_with_report(
+        html_content, src)
+    # 档位普查随写盘一起进日志（2026-12-04 复盘 P1）：降档此前只活在 CLI 只读面，
+    # 流水线内零调用 ⇒ "降了几条、落在哪几场"仓内无留痕。
+    # 2026-12-18 R4：档位注记不再写回渲染 HTML，普查行改由同源解析结果直接生成，
+    # 文本形制不变（旧表达式 format_anchor_census_lines 仍供旧块只读）。
+    if changed:
+        for line in census_lines:
+            print(line)
+    return html_new, changed, problems
 
 
 def report_cue_problems(problems):

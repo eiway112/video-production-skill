@@ -391,6 +391,7 @@ tl.set("body", {}, /* COVER_DURATION */);
 
 - `C["sN:词"]` 是 timeline 步写入的**场内相对秒**，不要手写绝对秒，也不要另建第二套时间；
 - 元素入场锚 `T.sN + C["sN:词"]`，不要绕开 CUE-MAP；
+- `data-cue-at` 缺省是 `reveal`；底图/容器用 `data-cue-action="present"`，已在场对象用 `emphasis`（须有真实样式/几何变化），业务概念与 ASR 匹配片段不同时只写一次 `data-cue-match`；契约唯一权威源见 `HyperFrames_HTML模板参考基准.md` §3.6；
 - 同组元素只亮当前项，前一项在后续项亮起时退到"已读"态（组让位）；
 - 首元素设建立拍上限（默认 2.2s），避免整场等第一个词。
 

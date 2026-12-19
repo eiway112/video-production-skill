@@ -39,8 +39,9 @@ from typing import Dict, Any, Optional
 import sys
 import io
 
-from _script_env import (delivery_notes_candidates, resolve_delivery_notes,
-                         revision_base_stem, subtitle_stem_candidates)
+from _script_env import (DELIVERY_COMMIT_MARKER, delivery_notes_candidates,
+                         resolve_delivery_notes, revision_base_stem,
+                         subtitle_stem_candidates)
 
 # 持住旧流对象，理由同 pipeline_runner（旧包装引用归零即 finalize，会关掉底层
 # buffer）；另须持住本次造出的新代——它没有别的持有者，下个重绑点一顶掉它即
@@ -83,7 +84,7 @@ def _load_delivery_rules() -> Dict[str, Any]:
         return json.loads(json.dumps(_DELIVERY_RULE_DEFAULTS))
 
 
-DELIVERY_COMMIT_MARKER = "_delivery_slot_committed.json"
+# 标记名单源住 _script_env（2026-12-07 收敛）：与 enhance/pipeline_runner 同名同源。
 
 
 def evaluate_product_state_consistency(video_path, pp_started, pp_completed,
@@ -176,13 +177,22 @@ def evaluate_product_state_consistency(video_path, pp_started, pp_completed,
 
     detail["check_basis"] = "delivery_commit_marker"
     detail["commit_marker"] = {k: commit_marker.get(k)
-                               for k in ("output", "bytes", "committed_at", "artifact_mtime")}
+                               for k in ("output", "bytes", "stage", "committed_at",
+                                         "sealed_at", "artifact_mtime")}
+    # 基准取**封存动作**时刻（2026-12-07 A1 交付恢复整改）。理由：发布现在发生在完工报告
+    # 阶段（资格成立后），必然晚于 postprocess 区间；若三腿沿用发布时刻，任何"补资料后再
+    # 发布"的正常恢复场景都会被 in_run_window 判成"登记属另一轮运行"——那是判据绑错对象，
+    # 不是片子有问题。不放大容差、不改 mtime、不倒填时间：committed_at 仍是真实动作时刻，
+    # 只是"哪个动作"由 stage 说清（candidate=封存 / slot=发布）。无 sealed_at 的旧登记与
+    # 直写槽位跑法逐字退回 committed_at，行为不变。
+    _basis_key = "sealed_at" if commit_marker.get("sealed_at") else "committed_at"
+    detail["commit_basis_field"] = _basis_key
     try:
-        committed_ts = datetime.fromisoformat(commit_marker["committed_at"]).timestamp()
+        committed_ts = datetime.fromisoformat(commit_marker[_basis_key]).timestamp()
     except (KeyError, TypeError, ValueError):
         for k in ("in_run_window", "not_rewritten", "not_stale"):
-            _leg(k, None, reason="登记里的 committed_at 不可解析")
-        detail["untested_reason"] = "落槽登记的 committed_at 不可解析"
+            _leg(k, None, reason=f"登记里的 {_basis_key} 不可解析")
+        detail["untested_reason"] = f"落槽登记的 {_basis_key} 不可解析"
         return False, detail
 
     detail["commit_minus_mtime_s"] = round(committed_ts - mtime, 3)
@@ -225,9 +235,10 @@ def evaluate_product_state_consistency(video_path, pp_started, pp_completed,
 
     verdicts = [v.get("passed") for v in detail["legs"].values()]
     consistent = all(v is True for v in verdicts)
-    detail["basis"] = ("基准＝落槽动作时刻（由交付槽位唯一写入点登记）。三腿分别裁定：落槽落在本轮 "
-                       "postprocess 区间内（与终检耗时无关）／成片 mtime 不晚于落槽／落槽与写盘的间隔"
-                       "不超自适应容差。成片 mtime 未被改写以迎合基准——它仍是独立测量值。")
+    detail["basis"] = ("基准＝封存/落槽动作时刻（由交付槽位唯一写入点登记，有 sealed_at 时取封存）。"
+                       "三腿分别裁定：动作落在本轮 postprocess 区间内（与终检耗时无关）／成片 mtime "
+                       "不晚于该动作／该动作与写盘的间隔不超自适应容差。成片 mtime 未被改写以迎合"
+                       "基准——它仍是独立测量值。发布时刻（如有）另记于 publication，不参与本三腿。")
     return consistent, detail
 
 
@@ -251,7 +262,8 @@ def run_delivery_audit(report: Dict[str, Any],
                        video_file: str,
                        subtitle_file: Optional[str],
                        state_file: Optional[str],
-                       config_file: str) -> Dict[str, Any]:
+                       config_file: str,
+                       delivery_target: Optional[str] = None) -> Dict[str, Any]:
     """交付审计（agent-wiki 角色分离落地：模型不得给自己打分）。
 
     背景：SKILL.md 旧版"自评量表"由执行者自评 5 维度，属 Generator 自证。
@@ -259,7 +271,10 @@ def run_delivery_audit(report: Dict[str, Any],
     全部维度由真实数据推导，治具裁定，退出码说话。
 
     参数 config_file 为项目流水线配置（审计模式下必填，供 prohibited_terms 与
-    narration_source 解析）。返回 {"dimensions": {...}, "passed": bool}。
+    narration_source 解析）。`delivery_target`（2026-12-07 A1）＝config 声明的交付路径：
+    **命名类判据按交付目标推导，测量类判据按实际被测对象取数**——资格成立前被测对象住在
+    候选位，若拿候选位推名字，交付说明维会去点一个业务上不存在的路径。缺省（未传）＝沿用
+    video_file，standalone 跑法行为逐字不变。返回 {"dimensions": {...}, "passed": bool}。
     """
     import hashlib
 
@@ -432,12 +447,18 @@ def run_delivery_audit(report: Dict[str, Any],
         from media_qa_gate import (delivery_notes_path, extract_subtitle_source_section,
                                    find_mismatched_delivery_notes,
                                    format_notes_name_mismatch, format_subtitle_source_line)
-        notes = delivery_notes_path(video_file)
-        resolved = resolve_delivery_notes(video_file)
+        # 命名按交付目标推导（2026-12-07 A1）：资格成立前被测件住在 temp 候选位，其
+        # parents[1] 不是 `成果文件/`，照被测路径推会去点一个业务上不存在的说明文件。
+        # 候选件与槽位件同名（_script_env.delivery_candidate_dir 刻意保持），故 stem 口径不变。
+        _notes_base = str(delivery_target or video_file)
+        notes = delivery_notes_path(_notes_base)
+        resolved = resolve_delivery_notes(_notes_base)
         notes_note = ""
         if resolved is None:
             # 归因分岔同 pipeline_runner 的打印面：错名 ≠ 未建，判红文案须给出改名这条路
-            cands = find_mismatched_delivery_notes(notes)
+            cands = find_mismatched_delivery_notes(
+                notes, video_name=Path(delivery_target or video_file).name,
+                project_name=report.get("project_name"))
             if cands:
                 d6_reasons.append(f"未按推导名创建（应为 {notes.name}）："
                                   f"{format_notes_name_mismatch(notes, cands)}")
@@ -696,17 +717,21 @@ def generate_report(
     subtitle_file: Optional[str] = None,
     state_file: Optional[str] = None,
     audit: bool = False,
-    config_file: Optional[str] = None
+    config_file: Optional[str] = None,
+    delivery_target: Optional[str] = None
 ) -> Dict[str, Any]:
     """生成数据驱动的完工报告
     
     参数：
       project_name: 项目名称
-      video_file: 视频文件路径
+      video_file: 视频文件路径（**实际被测位置**，2026-12-07 起可为 temp 候选件）
       subtitle_file: 字幕文件路径
       state_file: pipeline_state.json 路径
       audit: True 时追加交付审计（6 维度治具裁定，见 run_delivery_audit）
       config_file: 项目流水线配置路径（audit=True 时必填）
+      delivery_target: config 声明的交付路径。命名/台账类判据按它推导，测量类判据
+        始终按 video_file 取数——一份对象的 PASS 不得套到另一份对象上，反之命名判据也
+        不得去点一个业务上不存在的落点。缺省＝沿用 video_file（standalone 跑法不变）。
     
     返回：
       完工报告字典
@@ -737,6 +762,10 @@ def generate_report(
             "modified_at": datetime.fromtimestamp(video_path.stat().st_mtime).isoformat(),
             "ffprobe_available": "format" in video_metadata
         }
+        # 被测位置与声明的交付目标分列（2026-12-07 A1）：读报告的人据此知道这份结论
+        # 量的是哪一份实物、它将发布到哪里。二者同名不同目录是候选态的正常形态。
+        if delivery_target:
+            report["data_sources"]["video_file"]["declared_delivery_target"] = str(delivery_target)
         video_identity = _file_identity(video_path)
         if video_identity is None:
             report["data_sources"]["video_file"]["sha256"] = None
@@ -1027,6 +1056,12 @@ def generate_report(
                     decision = pipeline_state.get("render_budget_decision")
                     if isinstance(decision, dict):
                         cost["budget_decision"] = decision
+                    # A4 自动执行区间分账（住既有 render_metrics，仅透传不裁定）
+                    for _phase_key in ("phase_totals_seconds",
+                                       "last_render_phases_seconds",
+                                       "last_pre_measurement"):
+                        if isinstance(render_metrics.get(_phase_key), dict):
+                            cost[_phase_key] = render_metrics[_phase_key]
                     report["data_sources"]["render_cost"] = cost
 
                 # 数据源d：放行决策键与时间轴历史透出（2026-09-21 Lint② 附带建议1/2）。
@@ -1067,6 +1102,9 @@ def generate_report(
                     _val = pipeline_state.get(_skey)
                     if isinstance(_val, dict):
                         report["data_sources"][_dkey] = _val
+                _render_retry = pipeline_state.get("render_retry")
+                if isinstance(_render_retry, dict):
+                    report["data_sources"]["render_retry"] = _render_retry
                 _runs = pipeline_state.get("timeline_runs")
                 if isinstance(_runs, list) and _runs:
                     report["data_sources"]["timeline_runs"] = _runs
@@ -1091,7 +1129,10 @@ def generate_report(
     # 台账对账（2026-10-24）：台账是交付态的权威登记，必须与实物对撞。
     # 历史条目缺失只列出、不翻转本次结论（可能是用户主动清理）；当前交付条目
     # 已登记而字节不符＝台账与实物分叉，判红。
-    _registry_path = Path(video_file).parent.parent / "交付登记.json"
+    # 2026-12-07 A1：台账住在交付目标的父目录（`parent.parent`），被测件在候选位时
+    # 该路径会指到 temp 下不存在的台账——对账对象是"交付登记 ↔ 这一版实物"，与暂存
+    # 落点无关，故按声明的交付目标取；字节比对仍拿实际被测文件（不放宽身份）。
+    _registry_path = Path(delivery_target or video_file).parent.parent / "交付登记.json"
     _recon = reconcile_delivery_registry(_registry_path, video_file)
     report["data_sources"]["registry_reconciliation"] = _recon
     _cur = _recon.get("current") or {}
@@ -1125,7 +1166,8 @@ def generate_report(
         if not config_file:
             raise ValueError("audit=True requires config_file (delivery audit needs pipeline config)")
         report["audit"] = run_delivery_audit(
-            report, video_file, subtitle_file, state_file, config_file)
+            report, video_file, subtitle_file, state_file, config_file,
+            delivery_target=delivery_target)
 
     return report
 
@@ -1141,6 +1183,9 @@ def main():
     parser.add_argument('--audit', action='store_true',
                         help='Run delivery audit (fixture-verdict dimensions, replaces self-scoring)')
     parser.add_argument('--output-file', help='Output report file path')
+    parser.add_argument('--delivery-target',
+                        help='config 声明的交付路径：命名/台账类判据按它推导，测量仍按 '
+                             '--video-file（2026-12-07 A1 交付恢复整改；缺省＝沿用 --video-file）')
     
     args = parser.parse_args()
 
@@ -1154,7 +1199,8 @@ def main():
         subtitle_file=args.subtitle_file,
         state_file=args.state_file,
         audit=args.audit,
-        config_file=args.config_file
+        config_file=args.config_file,
+        delivery_target=args.delivery_target
     )
     
     # 输出报告

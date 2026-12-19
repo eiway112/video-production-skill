@@ -37,6 +37,7 @@ import time
 import argparse
 import tempfile
 import shutil
+from collections import Counter
 from pathlib import Path
 
 # 换包装保活对：持旧防旧包装析构关底层 buffer，持新防本轮新代被下个重绑点顶掉
@@ -334,7 +335,20 @@ def check_preview_safety(manifest_entries, temp_dir):
     return violations
 
 
-def layout_fullness_lines(section):
+def composition_size_confirmed(cs) -> bool:
+    """capture_manifest.composition_size 是否已确认（valid=true 且宽高为正数）。"""
+    if not isinstance(cs, dict) or cs.get("valid") is not True:
+        return False
+    w, h = cs.get("width"), cs.get("height")
+    return (isinstance(w, (int, float)) and not isinstance(w, bool)
+            and isinstance(h, (int, float)) and not isinstance(h, bool)
+            and w > 0 and h > 0)
+
+
+_UNSET = object()
+
+
+def layout_fullness_lines(section, composition_size=_UNSET, unconfirmed=None):
     """主体区填充率的**描述面**（2026-11-11 复盘批）：只读数、不裁定、不影响退出码。
 
     存在理由：安全门只裁 `content_bottom <= 安全线`——内容越多越贴线越易 FAIL，
@@ -355,8 +369,16 @@ def layout_fullness_lines(section):
     底沿口径会把"内容窄条铺到底"读成满，恰是本批要防的形态。
 
     不设阈值、不点名合格与否（2026-10-10 常设裁定：不为观感新增门禁）。
+    `unconfirmed` 非空（时间轴不可驱动/引用素材缺失）时同样不得输出正常读数。
     """
     head = "  [LAYOUT-FULLNESS] "
+    if unconfirmed:
+        return [head + f"UNTESTED — {unconfirmed}，"
+                "填充率读数不得按未确认采样输出（取数断链不得读成已检查）"]
+    if composition_size is not _UNSET and not composition_size_confirmed(composition_size):
+        src = composition_size.get("source") if isinstance(composition_size, dict) else None
+        return [head + f"UNTESTED — 画布尺寸未确认（source={src!r}），"
+                "布局填充读数不得按回落画布输出（取数断链不得读成已检查）"]
     if not isinstance(section, dict):
         return [head + "UNTESTED — 捕获脚本未产出 layout_fill 段"
                 "（取数没跑成，不得读成已检查）"]
@@ -689,6 +711,10 @@ def _write_check_record(record_name, temp_dir, status, findings, meta,
         record["report_lines"] = [str(x).strip() for x in report_lines]
     if decision:
         record["decision"] = decision
+    # 词级时刻真伪的独立第二数（2026-12-04 复盘 P1）：PASS 轮 findings 为空，若不同步
+    # 落盘重放计数，事后只剩一句 PASS、无从知道它比对过对齐记录还是压根没接这条腿。
+    if meta.get("anchor_replay") is not None:
+        record["anchor_replay"] = meta["anchor_replay"]
     path = Path(temp_dir) / record_name
     path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -842,6 +868,472 @@ def adjudicate_bar_overflow(bar, rules):
 def write_bar_overflow_record(temp_dir, status, findings, meta, report_lines=None, decision=None):
     """bar_overflow 裁定留痕（_bar_overflow_check.json）——语义见 _write_check_record。"""
     return _write_check_record(BAR_OVERFLOW_RECORD_NAME, temp_dir, status, findings, meta,
+                               report_lines=report_lines, decision=decision)
+
+
+CUE_REVEAL_REQUIRED_KEYS = ("pre_seconds", "post_seconds", "visible_opacity_min")
+CUE_REVEAL_RECORD_NAME = "_cue_reveal_sync_check.json"
+# 与 `cue_resolve.resolve_cue:170`／`preview_capture.js` 的场窗比较同一档容差：
+# 写盘值与重放值都按 round(t,3) 落，逐位相等才成立，0.001 已是宽口径。
+CUE_ANCHOR_TOLERANCE_SECONDS = 0.001
+
+
+def _empty_anchor_facts(manifest_path=None):
+    """项目没有 CUE 声明时的空事实：键齐备但**不产裁定**（adjudicate 只在有节点时读它）。"""
+    return {"manifest": str(manifest_path) if manifest_path else None, "entries": 0,
+            "declared_entries": 0, "declaration_keys": 0,
+            "tiers": {}, "value_mismatch": [], "sentence_tier": [],
+            "tier_stale": [], "scene_missing": [], "recheck_not_pass": [],
+            "declaration_invalid": [], "map_missing_declared": [], "map_extra_keys": [],
+            "declaration_conflict": [], "ambiguous": []}
+
+
+def load_cue_anchor_facts(html_content, manifest_path, cue_resolve_module=None):
+    """独立第二数：把写盘 CUE-MAP 的每条时刻与**对齐记录重放值**逐条对撞。
+
+    存在理由（2026-12-04 复盘 P1）：`adjudicate_cue_reveal_sync` 的 `cue_at` 取自
+    `window.__cueRevealMap`，即门禁与被测动画读同一个数——写盘值若是设计期按 4.33
+    发音字符/秒估的、或换锚后未重写，门禁结构上必然判 PASS，"估算 → 实测"这个切换点
+    全仓无独立校验。本函数从 `_timeline_manifest.json` 另取一数，与块内值对撞。
+
+    返回 (facts, None) 或 (None, 归因)——**取不到数不得当成没有缺陷**：
+    manifest 不在位／不可解析／块内某场在记录里没有条目，一律以归因带回，调用侧判 UNTESTED。
+    取数全程走 `cue_resolve` 公开函数（`parse_cue_map` / `lookup_scene` / `resolve_cue`），
+    本模块不复制第二份判据、不另起一套对齐。
+    """
+    try:
+        cr = cue_resolve_module or __import__("cue_resolve")
+    except ImportError as e:
+        return None, f"cue_resolve 模块取不回（{e}）"
+    parsed = cr.parse_cue_map(html_content)
+    if not parsed["has_block"]:
+        return None, "HTML 没有 CUE-MAP 块，档位与时刻无从重放对撞"
+    if parsed["problems"]:
+        return None, "CUE-MAP 块解析异常：" + "；".join(parsed["problems"][:3])
+    try:
+        rec = cr.load_manifest(str(manifest_path))
+    except FileNotFoundError:
+        return None, f"对齐记录不在位（{manifest_path}），独立第二数无从取数"
+    except (OSError, ValueError) as e:
+        return None, f"对齐记录不可解析（{type(e).__name__}: {e}）"
+    if not rec:
+        return None, f"对齐记录没有场景条目（{manifest_path}）"
+    decls = cr.scan_cue_declarations(html_content)
+    decl_matches = {}
+    declared_tokens = []
+    declaration_invalid = []
+    for d in decls:
+        sid, cue = d.get("scene_id"), d.get("cue")
+        if not sid or not cue:
+            declaration_invalid.append(f"{sid}:{cue}")
+            continue
+        key = f"{sid}:{cue}"
+        declared_tokens.append(key)
+        phrase = d.get("match") if d.get("match") is not None else cue
+        decl_matches.setdefault(key, set()).add(phrase)
+    declared_set = set(declared_tokens)
+    written_set = set(parsed["entries"].keys())
+    facts = {"manifest": str(manifest_path), "entries": len(parsed["entries"]),
+             "declared_entries": len(declared_tokens),
+             "declaration_keys": len(declared_set),
+             "tiers": {}, "value_mismatch": [], "sentence_tier": [],
+             "tier_stale": [], "scene_missing": [], "recheck_not_pass": [],
+             "declaration_invalid": declaration_invalid,
+             "map_missing_declared": sorted(declared_set - written_set),
+             "map_extra_keys": sorted(written_set - declared_set),
+             "declaration_conflict": sorted(k for k, ms in decl_matches.items() if len(ms) > 1),
+             "ambiguous": []}
+    for key, entry in parsed["entries"].items():
+        scene = cr.lookup_scene(rec, entry["scene"])
+        if scene is None:
+            facts["scene_missing"].append(key)
+            continue
+        matches = decl_matches.get(key)
+        if not matches:
+            phrase = entry["cue"]
+        elif len(matches) == 1:
+            phrase = next(iter(matches))
+        else:
+            facts["recheck_not_pass"].append(
+                {"key": key, "status": "UNTESTED",
+                 "reason": "同键声明匹配片段冲突，无从重放"})
+            continue
+        r = cr.resolve_cue(phrase, norm=scene.get("norm"), chars=scene.get("chars"),
+                           sentences=scene.get("sentences"))
+        tier = r.get("anchor") or "未物化"
+        facts["tiers"][tier] = facts["tiers"].get(tier, 0) + 1
+        if r["status"] != cr.PASS:
+            facts["recheck_not_pass"].append(
+                {"key": key, "status": r["status"], "reason": r.get("reason", "")})
+        if r.get("t") is not None and abs(float(r["t"]) - float(entry["t"])) \
+                > CUE_ANCHOR_TOLERANCE_SECONDS:
+            facts["value_mismatch"].append(
+                {"key": key, "written": entry["t"], "measured": r["t"],
+                 "delta": round(abs(float(r["t"]) - float(entry["t"])), 3)})
+        if tier != cr.ANCHOR_CHAR:
+            facts["sentence_tier"].append(
+                {"key": key, "anchor": tier, "ratio": r.get("matched_ratio"),
+                 "evidence": r.get("evidence")})
+        if r.get("evidence") == "word_char_ambiguous":
+            facts["ambiguous"].append(
+                {"key": key, "occurrences": r.get("occurrences"), "t": r.get("t")})
+        if entry.get("anchor") and entry["anchor"] != tier:
+            facts["tier_stale"].append(
+                {"key": key, "written": entry["anchor"], "measured": tier})
+    return facts, None
+
+
+def load_cue_reveal_rules(rules_path=None):
+    path = Path(rules_path) if rules_path else QUALITY_DIR / "video_quality_rules.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, f"配置文件缺失：{path}"
+    except (OSError, ValueError) as e:
+        return None, f"配置文件不可解析：{path.name}（{type(e).__name__}: {e}）"
+    section = data.get("cue_reveal_sync") if isinstance(data, dict) else None
+    if not isinstance(section, dict):
+        return None, f"{path.name} 缺 cue_reveal_sync 节（阈值断链，不得按猜测值裁定）"
+    missing = [k for k in CUE_REVEAL_REQUIRED_KEYS if k not in section]
+    if missing:
+        return None, f"{path.name} → cue_reveal_sync 缺必需键 {missing}"
+    rules = {}
+    for key in CUE_REVEAL_REQUIRED_KEYS:
+        raw = section[key]
+        if isinstance(raw, bool):
+            return None, f"{path.name} → cue_reveal_sync.{key} 不得为布尔值：{raw!r}"
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None, f"{path.name} → cue_reveal_sync.{key} 不可解析为数值：{raw!r}"
+        if key == "visible_opacity_min":
+            valid = 0 < value <= 1
+        else:
+            valid = 0 < value < float("inf")
+        if not valid:
+            return None, (f"{path.name} → cue_reveal_sync.{key} 非法：{raw!r}"
+                          "（秒数须有限正数，不透明度须在 (0,1]）")
+        rules[key] = value
+    return rules, None
+
+
+def adjudicate_cue_reveal_sync(cue, rules, anchor_facts=None):
+    import cue_resolve as cr
+    label = (f"阈值：CUE 前 {rules['pre_seconds']:g}s／后 {rules['post_seconds']:g}s "
+             f"可见线 {rules['visible_opacity_min']:g}")
+    if cue is None:
+        return gs.UNTESTED, [f"  [CUE-REVEAL] UNTESTED — 捕获脚本未产出 cue_reveal_sync 段；{label}"], [], {}
+    if not isinstance(cue, dict):
+        return (gs.UNTESTED,
+                [f"  [CUE-REVEAL] UNTESTED — cue_reveal_sync 段不是对象；{label}"], [],
+                {"reason": "cue_reveal_not_mapping"})
+
+    def _number(value):
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value == value and value not in (float("inf"), float("-inf")))
+
+    def _readable(node):
+        if not isinstance(node, dict):
+            return False
+        if not all(isinstance(node.get(k), str) for k in
+                   ("scene", "cue", "key", "selector", "reason")):
+            return False
+        if node["key"] != node["scene"] + ":" + node["cue"]:
+            return False
+        status = node.get("status")
+        if status not in {"PASS", "FAIL", "UNTESTED"}:
+            return False
+        if status == "UNTESTED":
+            return True
+        action = node.get("action", cr.DEFAULT_CUE_ACTION)
+        if action not in cr.CUE_ACTIONS:
+            return False
+        numeric_fail_reasons = {
+            "visible_before_cue", "not_visible_at_cue", "not_present_before_cue",
+            "emphasis_not_observed"}
+        if status == "PASS" or (status == "FAIL" and node.get("reason") in numeric_fail_reasons):
+            numeric_keys = ("cue_at", "pre_at", "post_at", "pre_opacity", "post_opacity",
+                            "pre_area", "post_area")
+            if not all(_number(node.get(k)) for k in numeric_keys):
+                return False
+            if not (node["pre_at"] < node["cue_at"] < node["post_at"]):
+                return False
+            if not (abs(node["pre_at"] - (node["cue_at"] - rules["pre_seconds"])) <= 1e-6
+                    and abs(node["post_at"] - (node["cue_at"] + rules["post_seconds"])) <= 1e-6):
+                return False
+            if not (0 <= node["pre_opacity"] <= 1 and 0 <= node["post_opacity"] <= 1):
+                return False
+            if node["pre_area"] < 0 or node["post_area"] < 0:
+                return False
+            for prefix in ("pre", "post"):
+                css_visible = node.get(prefix + "_css_visible")
+                if not isinstance(css_visible, bool):
+                    return False
+                expected = (css_visible and node[prefix + "_area"] > 0
+                            and node[prefix + "_opacity"] >= rules["visible_opacity_min"])
+                if node.get(prefix + "_visible") is not expected:
+                    return False
+            if status == "PASS":
+                if node.get("reason") != "":
+                    return False
+                if action == "reveal":
+                    return (node.get("pre_visible") is False
+                            and node.get("post_visible") is True and node["post_area"] > 0)
+                if action == "present":
+                    return (node.get("pre_visible") is True
+                            and node.get("post_visible") is True
+                            and node["pre_area"] > 0 and node["post_area"] > 0)
+                changed = node.get("changed_props")
+                return (node.get("pre_visible") is True
+                        and node.get("post_visible") is True
+                        and node["pre_area"] > 0 and node["post_area"] > 0
+                        and isinstance(changed, list) and len(changed) > 0
+                        and all(isinstance(x, str) and x for x in changed))
+            reason = node.get("reason")
+            if reason == "visible_before_cue":
+                return action == "reveal" and node.get("pre_visible") is True
+            if reason == "not_present_before_cue":
+                return action in {"present", "emphasis"} and node.get("pre_visible") is False
+            if reason == "not_visible_at_cue":
+                return node.get("post_visible") is False
+            changed = node.get("changed_props")
+            return (action == "emphasis"
+                    and node.get("pre_visible") is True
+                    and node.get("post_visible") is True
+                    and isinstance(changed, list) and len(changed) == 0)
+        if status == "FAIL":
+            if node["reason"] == "cue_key_missing":
+                return True
+            if node["reason"] == "cue_outside_scene":
+                numeric_keys = ("cue_at", "scene_start", "scene_end")
+                if not all(_number(node.get(k)) for k in numeric_keys):
+                    return False
+                return (node.get("time_src") in {"S-block", "T-block", "config-scenes"}
+                        and node["scene_end"] >= node["scene_start"]
+                        and (node["cue_at"] < node["scene_start"] - 0.001
+                             or node["cue_at"] > node["scene_end"] + 0.001))
+            return False
+        return True
+
+    def _runtime_keys_match():
+        keys = cue.get("keys")
+        nodes = cue.get("nodes")
+        if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+            return False
+        if not isinstance(nodes, list):
+            return False
+        node_keys = []
+        for node in nodes:
+            if not isinstance(node, dict) or not isinstance(node.get("key"), str):
+                return False
+            node_keys.append(node["key"])
+        return Counter(keys) == Counter(node_keys)
+
+    runtime_keys_match = _runtime_keys_match()
+    raw_nodes = cue.get("nodes")
+    trusted_fails = [node for node in raw_nodes
+                     if isinstance(node, dict) and node.get("status") == "FAIL"
+                     and _readable(node)] if runtime_keys_match and isinstance(raw_nodes, list) else []
+    if cue.get("fatal") == "cue_map_unavailable":
+        finding = {"reason": "cue_map_unavailable", "declarations": cue.get("declarations")}
+        return (gs.FAIL,
+                [f"  [CUE-REVEAL] FAIL — 声明了 data-cue-at，但运行期没有 CUE-MAP；{label}"],
+                [finding], dict(cue))
+    if cue.get("fatal") == "declaration_count_mismatch":
+        finding = {"reason": "declaration_count_mismatch",
+                   "expected": cue.get("expected_declarations"),
+                   "actual": cue.get("actual_declarations")}
+        return (gs.FAIL,
+                [f"  [CUE-REVEAL] FAIL — 静态 HTML 声明 {finding['expected']} 条，"
+                 f"取数段声明 {finding['actual']} 条；{label}"],
+                [finding], dict(cue))
+    if cue.get("fatal") == "declaration_identity_mismatch":
+        finding = {"reason": "declaration_identity_mismatch",
+                   "expected": cue.get("expected_keys"),
+                   "actual": cue.get("actual_keys")}
+        return (gs.FAIL,
+                [f"  [CUE-REVEAL] FAIL — 静态 HTML 与取数段的 (scene_id, cue) "
+                 f"身份不一致；期望 {finding['expected']}，实际 {finding['actual']}；{label}"],
+                [finding], dict(cue))
+    if cue.get("fatal") == "declaration_identity_unreadable":
+        if trusted_fails:
+            return (gs.FAIL,
+                    [f"  [CUE-REVEAL] FAIL — 已测到 {len(trusted_fails)} 个元素未按 CUE 节奏揭示；"
+                     f"声明身份列表同时不可读；{label}"],
+                    trusted_fails, {"reason": "measured_fail",
+                                     "declaration_identity_unreadable": True})
+        finding = {"reason": "declaration_identity_unreadable",
+                   "actual": cue.get("actual_keys")}
+        return (gs.UNTESTED,
+                [f"  [CUE-REVEAL] UNTESTED — 取数段未返回可核对的声明身份列表；{label}"],
+                [finding], dict(cue))
+    hint = cue.get("status_hint")
+    if hint:
+        if trusted_fails:
+            return (gs.FAIL,
+                    [f"  [CUE-REVEAL] FAIL — 已测到 {len(trusted_fails)} 个元素未按 CUE 节奏揭示；"
+                     f"取数同时报告 {hint}；{label}"],
+                    trusted_fails, {"reason": "measured_fail", "status_hint": hint})
+        why = {"thresholds_not_passed": "调用方未传阈值 " + str(cue.get("missing")),
+               "declaration_count_mismatch": (
+                   f"静态 HTML 声明 {cue.get('expected_declarations')} 条，取数段声明 "
+                   f"{cue.get('actual_declarations')} 条"),
+               "measure_failed": "取数异常 " + str(cue.get("error")),
+               "timeline_unavailable": "页面没有可 seek 的 GSAP 主时间轴"}.get(hint, str(hint))
+        return gs.UNTESTED, [f"  [CUE-REVEAL] UNTESTED — {why}；{label}"], [], dict(cue)
+    declarations = cue.get("declarations")
+    if not isinstance(declarations, int) or isinstance(declarations, bool) or declarations < 0:
+        if trusted_fails:
+            return (gs.FAIL,
+                    [f"  [CUE-REVEAL] FAIL — 已测到 {len(trusted_fails)} 个元素未按 CUE 节奏揭示；"
+                     f"声明计数同时不可读；{label}"],
+                    trusted_fails, {"reason": "measured_fail", "declarations_unreadable": True})
+        return (gs.UNTESTED,
+                [f"  [CUE-REVEAL] UNTESTED — declarations 不是非负整数；{label}"], [],
+                {"reason": "declarations_unreadable"})
+    raw_nodes = cue.get("nodes")
+    if declarations == 0:
+        if raw_nodes not in ([], None):
+            count = len(raw_nodes) if isinstance(raw_nodes, list) else "非列表"
+            return (gs.UNTESTED,
+                    [f"  [CUE-REVEAL] UNTESTED — 声明为 0 但带回 {count} 节点；{label}"],
+                    [], {"reason": "zero_declarations_with_nodes"})
+        return (gs.NOT_APPLICABLE,
+                [f"  [CUE-REVEAL] NOT_APPLICABLE — 无 data-cue-at 声明，本项不裁定也不计通过；{label}"],
+                [], dict(cue))
+    if cue.get("has_cue_map") is False:
+        finding = {"reason": "cue_map_unavailable", "declarations": declarations}
+        return (gs.FAIL,
+                [f"  [CUE-REVEAL] FAIL — 取数段确认运行期没有 CUE-MAP；{label}"],
+                [finding], {"reason": "cue_map_unavailable"})
+    if trusted_fails:
+        lines = [f"  [CUE-REVEAL] FAIL — {len(trusted_fails)} 个元素未按 CUE 节奏揭示"]
+        for n in trusted_fails[:10]:
+            lines.append(f"    ✗ {n.get('scene')}「{n.get('cue')}」{n.get('selector')}: "
+                         f"{n.get('reason') or 'FAIL'} @CUE {n.get('cue_at')}")
+        return gs.FAIL, lines, trusted_fails, {"reason": "measured_fail"}
+    if cue.get("has_cue_map") is not True:
+        return (gs.UNTESTED,
+                [f"  [CUE-REVEAL] UNTESTED — 取数段未确认 CUE-MAP 在位；{label}"], [],
+                {"reason": "cue_map_unconfirmed"})
+    if cue.get("has_timeline") is not True:
+        return (gs.UNTESTED,
+                [f"  [CUE-REVEAL] UNTESTED — 取数段未确认可 seek 的主时间轴；{label}"], [],
+                {"reason": "timeline_unconfirmed"})
+    if cue.get("time_src") not in {"S-block", "T-block", "config-scenes"}:
+        return (gs.UNTESTED,
+                [f"  [CUE-REVEAL] UNTESTED — 场景时刻源缺失或不可信：{cue.get('time_src')!r}；{label}"],
+                [], {"reason": "time_source_unconfirmed"})
+    if not isinstance(raw_nodes, list):
+        return (gs.UNTESTED,
+                [f"  [CUE-REVEAL] UNTESTED — nodes 不是列表；{label}"], [],
+                {"reason": "nodes_not_list"})
+    if len(raw_nodes) != declarations:
+        return (gs.UNTESTED,
+                [f"  [CUE-REVEAL] UNTESTED — 声明 {declarations} 条但取数节点 {len(raw_nodes)} 个，"
+                 f"测量面不完整；{label}"], [], {"reason": "node_count_mismatch"})
+    if not runtime_keys_match:
+        return (gs.UNTESTED,
+                [f"  [CUE-REVEAL] UNTESTED — 取数节点身份与运行期声明键集合不一致；{label}"],
+                [], {"reason": "runtime_identity_mismatch"})
+    untested, unreadable = [], []
+    reason_text = {
+        "visible_before_cue": "CUE 前已可见",
+        "not_visible_at_cue": "CUE 时仍不可见",
+        "not_present_before_cue": "CUE 前尚未在场",
+        "emphasis_not_observed": "CUE 前后无可测的视觉变化",
+        "unknown_cue_action": "未知的 data-cue-action",
+        "cue_key_missing": "CUE-MAP 缺键",
+        "cue_outside_scene": "CUE 时刻越出场窗",
+        "time_source_unavailable": "场景时间源不可用",
+        "no_layout_box": "元素没有布局盒",
+        "cue_at_scene_start": "CUE 位于场景首，前帧无从取样",
+        "insufficient_pre_window": "CUE 距场首不足完整前窗，不能越场取样",
+        "insufficient_post_window": "CUE 距场尾不足完整后窗，不能越场取样",
+    }
+
+    for node in raw_nodes:
+        if not _readable(node):
+            unreadable.append(str(node.get("key", "?")) if isinstance(node, dict) else str(node)[:40])
+        elif node["status"] == "UNTESTED":
+            untested.append(node)
+    meta = {"time_src": cue.get("time_src"), "samples": declarations * 2,
+            "measured_nodes": len(raw_nodes), "candidates": declarations,
+            "unreadable": len(unreadable)}
+    head = (f"  [CUE-REVEAL] 时刻源={cue.get('time_src')} 声明 {declarations} 条，"
+            f"取数节点 {len(raw_nodes)} 个（{label}）")
+    if untested or unreadable:
+        detail = []
+        for n in untested[:10]:
+            detail.append(f"{n.get('scene')}「{n.get('cue')}」"
+                          f"（{reason_text.get(n.get('reason'), n.get('reason'))}）")
+        detail.extend(f"不可读节点 {x}" for x in unreadable[:10])
+        return (gs.UNTESTED,
+                [f"  [CUE-REVEAL] UNTESTED — {len(untested) + len(unreadable)} 个节点无从裁定："
+                 + "；".join(detail) + f"；{label}"], [], meta)
+    # ── 独立第二数（2026-12-04 复盘 P1-c）───────────────────────────────────
+    # 上面的全部判据都建立在 `cue_at` 上，而 `cue_at` 来自页面读的 CUE-MAP——门禁与被测
+    # 动画同源，"块里的值是不是对齐实测值"这条链上无一处能答。此处拿对齐记录重放的读数
+    # 对撞：**两帧取样全过但值是设计期估的，也不得判通过**。
+    # 只在 PASS 位点介入（FAIL/UNTESTED 已由上游分支带回，优先级不变）。
+    # `anchor_facts is None` ＝调用方没接这条腿（生产链由 main 传入，用例锁定字面接线，
+    # 断线即红）；此时不新增裁定，避免把既有外部调用方整体改判。
+    if anchor_facts is not None:
+        if anchor_facts.get("unavailable"):
+            return (gs.UNTESTED,
+                    [f"  [CUE-REVEAL] UNTESTED — 独立第二数取不回："
+                     f"{anchor_facts['unavailable']}；取样两帧虽过，值本身未经对齐印证；{label}"],
+                    [{"reason": "anchor_facts_unavailable",
+                      "detail": anchor_facts["unavailable"]}],
+                    {**meta, "anchor_replay": {"unavailable": anchor_facts["unavailable"]}})
+        meta["anchor_replay"] = {
+            "entries": anchor_facts["entries"],
+            "declared": anchor_facts.get("declaration_keys", 0),
+            "tiers": anchor_facts["tiers"],
+            "value_mismatch": len(anchor_facts["value_mismatch"]),
+            "sentence_tier": len(anchor_facts["sentence_tier"]),
+            "tier_stale": len(anchor_facts["tier_stale"]),
+            "scene_missing": len(anchor_facts["scene_missing"]),
+            "recheck_not_pass": len(anchor_facts["recheck_not_pass"]),
+            "map_missing_declared": len(anchor_facts.get("map_missing_declared", [])),
+            "map_extra_keys": len(anchor_facts.get("map_extra_keys", [])),
+            "declaration_conflict": len(anchor_facts.get("declaration_conflict", [])),
+            "declaration_invalid": len(anchor_facts.get("declaration_invalid", [])),
+            "ambiguous": len(anchor_facts.get("ambiguous", []))}
+        gaps = []
+        for label_key, bucket in (
+                ("写盘值与对齐重放不符", anchor_facts["value_mismatch"]),
+                ("锚点已降级句级（揭示早于实际读音）", anchor_facts["sentence_tier"]),
+                ("块内档位与重放不符", anchor_facts["tier_stale"]),
+                ("该场在对齐记录里没有条目", [{"key": k} for k in anchor_facts["scene_missing"]]),
+                ("重放状态非 PASS", anchor_facts["recheck_not_pass"]),
+                ("声明键未写入 CUE-MAP",
+                 [{"key": k} for k in anchor_facts.get("map_missing_declared", [])]),
+                ("CUE-MAP 含未声明多余键",
+                 [{"key": k} for k in anchor_facts.get("map_extra_keys", [])]),
+                ("同键声明匹配片段冲突",
+                 [{"key": k} for k in anchor_facts.get("declaration_conflict", [])]),
+                ("声明形式不可归属",
+                 [{"key": k} for k in anchor_facts.get("declaration_invalid", [])]),
+                ("短语多次出现，证据等级非唯一词级实测", anchor_facts.get("ambiguous", []))):
+            if bucket:
+                shown = "、".join(
+                    f"{x['key']}(写{x.get('written')}/测{x.get('measured', x.get('t', '—'))})"
+                    for x in bucket[:4])
+                gaps.append(f"{label_key} {len(bucket)} 条：{shown}"
+                            + ("…" if len(bucket) > 4 else ""))
+        if gaps:
+            findings = [{"reason": "anchor_replay_divergence", "detail": g} for g in gaps]
+            return (gs.UNTESTED,
+                    [f"  [CUE-REVEAL] UNTESTED — 取样通过但对齐重放不闭环，词级时刻真伪"
+                     f"无从裁定（{len(gaps)} 类）"] + [f"    · {g}" for g in gaps] + [head],
+                    findings, meta)
+        head += f" 档位重放 {anchor_facts['entries']} 条逐条闭环"
+    return gs.PASS, [f"  [CUE-REVEAL] PASS — {declarations} 个元素均在 CUE 时揭示"] + [head], [], meta
+
+
+def write_cue_reveal_sync_record(temp_dir, status, findings, meta, report_lines=None, decision=None):
+    return _write_check_record(CUE_REVEAL_RECORD_NAME, temp_dir, status, findings, meta,
                                report_lines=report_lines, decision=decision)
 
 
@@ -1216,6 +1708,11 @@ def main():
     parser.add_argument("--bar-overflow-rules", default=None,
                         help="覆盖 bar_overflow 阈值文件路径（回归取证用；默认读 "
                              "config/quality/video_quality_rules.json 单一权威源）")
+    parser.add_argument("--accept-cue-reveal-untested", action="store_true",
+                        help="CUE 揭示时序判据无从裁定时知情放行（默认阻断；放行必须留痕）")
+    parser.add_argument("--cue-reveal-rules", default=None,
+                        help="覆盖 cue_reveal_sync 阈值文件路径（回归取证用；默认读 "
+                             "config/quality/video_quality_rules.json 单一权威源）")
     # 刻意**没有** --accept-box-overlap-*：本判据定档为只点名不阻断（FAIL 与 UNTESTED 都不
     # 参与退出码），既然不阻断就不存在"放行"这一动作——加一个用不到的开关即假结构。
     parser.add_argument("--box-overlap-rules", default=None,
@@ -1334,6 +1831,26 @@ def main():
     # 与本仓四态纪律相悖。phase2_error 让这一态可见、可阻断。
     phase2_error = None
     safety_untested = None
+    # R5 画布尺寸归因（取数在 preview_capture.js → manifest.composition_size，
+    # 裁定在此）：缺失/valid=false 一律 UNTESTED，不得按回落视口判 PASS。
+    comp_status = None
+    comp_line = ""
+    # 时间轴驱动/引用素材状态（2026-12-18 A2 修复批）：取数在 preview_capture.js →
+    # manifest.timeline_driver / missing_assets，裁定在此；缺失或未确认一律 UNTESTED。
+    driver_status = None
+    driver_line = ""
+    assets_status = None
+    assets_line = ""
+    if args.density_only:
+        comp_status = gs.NOT_APPLICABLE
+        comp_line = ("  [COMPOSITION-SIZE] NOT_APPLICABLE — 本次只跑密度分析"
+                     "（不启动截图，无 capture_manifest 尺寸声明）")
+        driver_status = gs.NOT_APPLICABLE
+        driver_line = ("  [TIMELINE-DRIVER] NOT_APPLICABLE — 本次只跑密度分析"
+                       "（不启动截图，无 capture_manifest 驱动声明）")
+        assets_status = gs.NOT_APPLICABLE
+        assets_line = ("  [ASSET-REFS] NOT_APPLICABLE — 本次只跑密度分析"
+                       "（不启动截图，无 capture_manifest 素材状态）")
     # 版面塌陷门禁：阈值先读，读不回即整项无从裁定（不得带着猜测值跑取数）
     text_fit_rules, text_fit_rules_reason = load_text_fit_rules(args.text_fit_rules)
     fit_status = None
@@ -1360,6 +1877,18 @@ def main():
         bar_status = gs.NOT_APPLICABLE
         bar_lines = ["  [BAR-OVERFLOW] NOT_APPLICABLE — 本次只跑密度分析"
                      "（--density-only 不启动截图，容器几何取数无对象）"]
+    cue_rules, cue_rules_reason = load_cue_reveal_rules(args.cue_reveal_rules)
+    cue_status = None
+    cue_lines = []
+    cue_findings = []
+    cue_meta = {"thresholds": cue_rules}
+    if cue_rules is None:
+        cue_status = gs.UNTESTED
+        cue_lines = [f"  [CUE-REVEAL] UNTESTED — 阈值断链：{cue_rules_reason}"]
+    elif args.density_only:
+        cue_status = gs.NOT_APPLICABLE
+        cue_lines = ["  [CUE-REVEAL] NOT_APPLICABLE — 本次只跑密度分析"
+                     "（--density-only 不启动浏览器，CUE 时序取数无对象）"]
     # 绘制盒压他人文字：同判据先读阈值。本项定档为只点名不阻断，故不参与退出码，
     # 但阈值断链仍要显式判 UNTESTED 并点名——"没配置"不得读成"查过且干净"，也不得读成"没这项检查"。
     ovl_rules, ovl_rules_reason = load_box_overlap_rules(args.box_overlap_rules)
@@ -1460,6 +1989,10 @@ def main():
             # 即静默回吐 threshold_not_passed，这一态由 adjudicate 判 UNTESTED 并点名。
             if ovl_rules is not None:
                 cmd += [f"--overlap-min-px={ovl_rules['min_overlap_px']:g}"]
+            if cue_rules is not None:
+                cmd += [f"--cue-pre-seconds={cue_rules['pre_seconds']:g}",
+                        f"--cue-post-seconds={cue_rules['post_seconds']:g}",
+                        f"--cue-visible-opacity={cue_rules['visible_opacity_min']:g}"]
             # 时刻值随命令行下传（取数在 node、裁定在此）；两侧字面必须一致，
             # 改名而不改对面＝静默不出图（用例87 D12 段锁同一枚字面）
             if extra_times:
@@ -1485,6 +2018,85 @@ def main():
                 manifest_path = capture_dir / "capture_manifest.json"
                 if manifest_path.exists():
                     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+                    _comp = manifest.get("composition_size")
+                    if composition_size_confirmed(_comp):
+                        comp_status = gs.PASS
+                        comp_line = (f"  [COMPOSITION-SIZE] PASS — 画布尺寸已确认 "
+                                     f"{_comp.get('width')}x{_comp.get('height')}"
+                                     f"（来源：{_comp.get('source')}）")
+                    else:
+                        comp_status = gs.UNTESTED
+                        _csrc = _comp.get("source") if isinstance(_comp, dict) else None
+                        comp_line = ("  [COMPOSITION-SIZE] UNTESTED — capture_manifest."
+                                     f"composition_size 缺失或未确认（valid={_comp.get('valid') if isinstance(_comp, dict) else None!r}, "
+                                     f"source={_csrc!r}），不得按回落画布判 PASS")
+                    print(comp_line)
+                    _drv = manifest.get("timeline_driver")
+                    if isinstance(_drv, dict) and _drv.get("status") == "ok":
+                        driver_status = gs.PASS
+                        driver_line = ("  [TIMELINE-DRIVER] PASS — 时间轴可驱动"
+                                       f"（via={_drv.get('via')}）")
+                    else:
+                        driver_status = gs.UNTESTED
+                        _dst = _drv.get("status") if isinstance(_drv, dict) else None
+                        _derr = _drv.get("error") if isinstance(_drv, dict) else None
+                        driver_line = ("  [TIMELINE-DRIVER] UNTESTED — capture_manifest."
+                                       f"timeline_driver 缺失或不可驱动（status={_dst!r}"
+                                       + (f", error={_derr!r}" if _derr else "")
+                                       + "），采样时刻未被 seek，读数不得读成 PASS")
+                    print(driver_line)
+                    _miss_refs = manifest.get("missing_assets")
+                    if isinstance(_miss_refs, list) and not _miss_refs:
+                        assets_status = gs.PASS
+                        assets_line = "  [ASSET-REFS] PASS — HTML 引用的相对素材均已在位"
+                    elif isinstance(_miss_refs, list) and _miss_refs:
+                        assets_status = gs.UNTESTED
+                        _miss_shown = ", ".join(str(x) for x in _miss_refs[:8])
+                        assets_line = ("  [ASSET-REFS] UNTESTED — 引用素材无法定位 "
+                                       f"{len(_miss_refs)} 项 -> {_miss_shown}"
+                                       + ("…" if len(_miss_refs) > 8 else "")
+                                       + "；画面该元素缺失，读数不得读成 PASS")
+                    else:
+                        assets_status = gs.UNTESTED
+                        assets_line = ("  [ASSET-REFS] UNTESTED — capture_manifest."
+                                       "missing_assets 缺失或非列表，素材无法定位状态未取到")
+                    print(assets_line)
+                    import cue_resolve as _cue_resolve
+                    static_declarations = _cue_resolve.scan_cue_declarations(html_content)
+                    static_cue_count = len(static_declarations)
+                    static_keys = [
+                        f"{decl.get('scene_id')}:{decl.get('cue')}"
+                        for decl in static_declarations
+                    ]
+                    cue_manifest = manifest.get("cue_reveal_sync")
+                    if cue_manifest is None and static_cue_count == 0:
+                        manifest["cue_reveal_sync"] = {
+                            "declarations": 0, "keys": [], "time_src": "none", "nodes": []}
+                    elif isinstance(cue_manifest, dict) \
+                            and cue_manifest.get("status_hint") not in {
+                                "measure_failed", "thresholds_not_passed"}:
+                        runtime_keys = cue_manifest.get("keys")
+                        if cue_manifest.get("declarations") != static_cue_count:
+                            manifest["cue_reveal_sync"] = {
+                                **cue_manifest,
+                                "fatal": "declaration_count_mismatch",
+                                "expected_declarations": static_cue_count,
+                                "actual_declarations": cue_manifest.get("declarations"),
+                            }
+                        elif not isinstance(runtime_keys, list) \
+                                or any(not isinstance(key, str) for key in runtime_keys):
+                            manifest["cue_reveal_sync"] = {
+                                **cue_manifest,
+                                "fatal": "declaration_identity_unreadable",
+                                "actual_keys": runtime_keys,
+                            }
+                        elif Counter(static_keys) != Counter(runtime_keys):
+                            manifest["cue_reveal_sync"] = {
+                                **cue_manifest,
+                                "fatal": "declaration_identity_mismatch",
+                                "expected_keys": static_keys,
+                                "actual_keys": runtime_keys,
+                            }
                     capture_count = len(manifest.get("scenes", []))
                     for err in manifest.get("errors", []):
                         if err.get("sceneId") is None:
@@ -1524,6 +2136,23 @@ def main():
                     for line in bar_lines:
                         print(line)
 
+                    if cue_rules is not None:
+                        # 独立第二数的取数点：`_timeline_manifest.json` 与预览记录同目录
+                        # （tts 步落盘、timeline 步消费），与
+                        # pipeline_runner._step_inputs("preview") 登记的那条必须同路径，
+                        # 否则就是 A06"登记面≠真实读取路径"。
+                        cue_anchor_facts, cue_anchor_reason = load_cue_anchor_facts(
+                            html_content, temp_dir / "_timeline_manifest.json",
+                            cue_resolve_module=_cue_resolve)
+                        if cue_anchor_facts is None:
+                            cue_anchor_facts = {"unavailable": cue_anchor_reason}
+                        cue_status, cue_lines, cue_findings, _cue_meta = adjudicate_cue_reveal_sync(
+                            manifest.get("cue_reveal_sync"), cue_rules,
+                            anchor_facts=cue_anchor_facts)
+                        cue_meta.update(_cue_meta)
+                    for line in cue_lines:
+                        print(line)
+
                     # 绘制盒压他人文字裁定：同一次 node 调用取回的绘制栈证据，裁定面在此。
                     # 阈值断链时不进 adjudicate（判完的项不得再走一遍取数，同 text_fit/bar）。
                     if ovl_rules is not None:
@@ -1535,7 +2164,15 @@ def main():
 
                     # 留白描述面（不裁定）：同一次 node 调用取回的几何盒，
                     # 分母与聚合在此。缺段由 layout_fullness_lines 自己点名。
-                    fullness_lines = layout_fullness_lines(manifest.get("layout_fill"))
+                    fullness_lines = layout_fullness_lines(
+                        manifest.get("layout_fill"), manifest.get("composition_size"))
+                    if not (driver_status == gs.PASS and assets_status == gs.PASS):
+                        _full_why = ("时间轴不可驱动或驱动状态未确认"
+                                     if driver_status != gs.PASS
+                                     else "引用素材无法定位或状态未确认")
+                        fullness_lines = layout_fullness_lines(
+                            None, manifest.get("composition_size"),
+                            unconfirmed=_full_why)
                     for line in fullness_lines:
                         print(line)
 
@@ -1643,6 +2280,27 @@ def main():
         bar_record_path = None
         print(f"  [BAR-OVERFLOW] 留痕写入失败（不影响裁定，影响追溯）: {e}")
 
+    if cue_status is None:
+        cue_status = gs.UNTESTED
+        cue_lines = ["  [CUE-REVEAL] UNTESTED — 捕获脚本未成功返回，cue_reveal_sync 取数无落盘证据"]
+        print(cue_lines[0])
+    # 独立第二数的留痕面（与裁定面刻意分开）：无 CUE 声明时裁定走 NOT_APPLICABLE，
+    # 但重放事实仍须进 `_cue_reveal_sync_check.json`，否则"上盘后无留痕"照旧。
+    if "anchor_replay" not in cue_meta:
+        cue_meta["anchor_replay"] = _empty_anchor_facts(
+            temp_dir / "_timeline_manifest.json")
+    cue_decision = ("accepted_untested" if cue_status == gs.UNTESTED
+                    and args.accept_cue_reveal_untested else None)
+    cue_accept_record_failed = False
+    try:
+        cue_record_path = write_cue_reveal_sync_record(
+            temp_dir, cue_status, cue_findings, cue_meta,
+            report_lines=cue_lines, decision=cue_decision)
+    except OSError as e:
+        cue_record_path = None
+        cue_accept_record_failed = bool(cue_decision)
+        print(f"  [CUE-REVEAL] 留痕写入失败（不影响裁定，影响追溯）: {e}")
+
     # 同族兜底：box_overlap 随同一次 node 调用取数，未跑成时补 UNTESTED 并点名。
     if ovl_status is None:
         ovl_status = gs.UNTESTED
@@ -1654,6 +2312,22 @@ def main():
     except OSError as e:
         ovl_record_path = None
         print(f"  [BOX-OVERLAP] 留痕写入失败（不影响裁定，影响追溯）: {e}")
+
+    if not args.density_only and comp_status is None:
+        comp_status = gs.UNTESTED
+        comp_line = ("  [COMPOSITION-SIZE] UNTESTED — 捕获脚本未成功返回，"
+                     "composition_size 取数无落盘证据")
+        print(comp_line)
+    if not args.density_only and driver_status is None:
+        driver_status = gs.UNTESTED
+        driver_line = ("  [TIMELINE-DRIVER] UNTESTED — 捕获脚本未成功返回，"
+                       "timeline_driver 取数无落盘证据")
+        print(driver_line)
+    if not args.density_only and assets_status is None:
+        assets_status = gs.UNTESTED
+        assets_line = ("  [ASSET-REFS] UNTESTED — 捕获脚本未成功返回，"
+                       "missing_assets 取数无落盘证据")
+        print(assets_line)
 
     if not fullness_lines:
         fullness_lines = layout_fullness_lines(None)
@@ -1747,6 +2421,15 @@ def main():
     if bar_record_path is not None:
         report_lines.append(f"  留痕: {bar_record_path}")
 
+    report_lines.append("")
+    report_lines.append("== CUE Reveal Sync (词级点亮与元素揭示时序) ==")
+    report_lines.extend(cue_lines)
+    report_lines.append(f"  状态: {cue_status}"
+                        + (f"（已按 --accept-cue-reveal-untested 放行，留痕 decision="
+                           f"{cue_decision}）" if cue_decision else ""))
+    if cue_record_path is not None:
+        report_lines.append(f"  留痕: {cue_record_path}")
+
     # Box overlap（绘制盒盖住他人字形：运行时几何判据，定档＝只点名不阻断）
     report_lines.append("")
     report_lines.append("== Box Overlap (绘制盒压他人文字) ==")
@@ -1755,6 +2438,20 @@ def main():
                         f"（本项不阻断、无放行开关；翻转前置与普查读数见 AGENTS 门禁表同名行）")
     if ovl_record_path is not None:
         report_lines.append(f"  留痕: {ovl_record_path}")
+
+    # 画布尺寸归因（R5）：取数回落时本项 UNTESTED，不得按回落视口读成通过
+    report_lines.append("")
+    report_lines.append("== Composition Size (画布尺寸归因) ==")
+    report_lines.append(comp_line)
+    report_lines.append(f"  状态: {comp_status}")
+
+    # 时间轴驱动与引用素材（2026-12-18 A2 修复批）：未确认一律 UNTESTED，不读成 PASS
+    report_lines.append("")
+    report_lines.append("== Timeline Driver & Asset Refs (时间轴驱动/引用素材) ==")
+    report_lines.append(driver_line)
+    report_lines.append(f"  状态: {driver_status}")
+    report_lines.append(assets_line)
+    report_lines.append(f"  状态: {assets_status}")
 
     # Layout fullness（描述面，2026-11-11 复盘批）：留白在渲染前可见，不裁定
     if fullness_lines:
@@ -1817,6 +2514,32 @@ def main():
                                else "—— 不得读成该项干净"))
     elif bar_status == gs.NOT_APPLICABLE:
         report_lines.append("  [N/A] 容器溢出判据无测量对象（对象为 0 ≠ 查过且干净）")
+    if cue_status == gs.FAIL:
+        report_lines.append(f"  [FAIL] {len(cue_findings)} 个元素未按 CUE 节奏揭示"
+                            "（详见 == CUE Reveal Sync == 节）")
+    elif cue_status == gs.UNTESTED:
+        report_lines.append("  [UNTESTED] CUE 揭示时序判据无从裁定"
+                            + (f"（decision={cue_decision}，已知情放行）" if cue_decision
+                               else "—— 不得读成该项干净"))
+    elif cue_status == gs.NOT_APPLICABLE:
+        report_lines.append("  [N/A] CUE 揭示时序判据无声明对象（对象为 0 ≠ 查过且干净）")
+    if comp_status == gs.UNTESTED:
+        report_lines.append("  [UNTESTED] 画布尺寸未确认（composition_size 缺失/无效）"
+                            "—— 预览视口可能与画布不符，不得读成 PASS")
+    elif comp_status == gs.PASS:
+        report_lines.append("  [PASS] 画布尺寸已确认（composition_size valid=true）")
+    if driver_status == gs.UNTESTED:
+        report_lines.append("  [UNTESTED] 时间轴不可驱动或驱动状态未确认"
+                            "（timeline_driver 缺失/非 ok）—— 采样时刻未真正 seek，"
+                            "不得读成 PASS")
+    elif driver_status == gs.PASS:
+        report_lines.append("  [PASS] 时间轴可驱动（timeline_driver status=ok）")
+    if assets_status == gs.UNTESTED:
+        report_lines.append("  [UNTESTED] 引用素材无法定位或状态未确认"
+                            "（missing_assets 非空/缺失）—— 画面元素缺失，"
+                            "不得读成 PASS")
+    elif assets_status == gs.PASS:
+        report_lines.append("  [PASS] 引用素材均在位（missing_assets 为空）")
     total_deserts = len(desert_windows)
     total_sparse = len(sparse_windows)
     if total_deserts == 0 and total_sparse <= 1:
@@ -1853,13 +2576,18 @@ def main():
               "（阈值见 video_quality_rules.json → bar_overflow）—— "
               "加高容器／调整内容高度后重跑预览，禁止带此形态进入全量渲染。")
         return 2
+    if cue_status == gs.FAIL:
+        print(f"\nPREVIEW FAILED: {len(cue_findings)} 个元素未按 CUE 节奏揭示"
+              "（阈值见 video_quality_rules.json → cue_reveal_sync）—— "
+              "把揭示锚改到对应 CUE 时刻，或删除无效/重复初始化后重跑预览。")
+        return 2
 
     # 退出码 2 = 真实溢出；3 = 预检存在盲区（零截图或部分场景未截到）。
     # 两者都不得当作 PASS 放行——盲区里溢出多少张图都不会被看见。
     if not args.density_only and phase2_error:
-        print(f"\nPREVIEW FAILED: 预览阶段异常（{phase2_error}）—— 字幕安全区、版面塌陷与"
-              "容器溢出三项本次没有跑完，异常被打印不等于检查通过。修好取数链后重跑预览，"
-              "禁止带着这一盲区进入全量渲染。")
+        print(f"\nPREVIEW FAILED: 预览阶段异常（{phase2_error}）—— 字幕安全区、版面塌陷、"
+              "容器溢出与 CUE 揭示时序四项本次没有跑完，异常被打印不等于检查通过。"
+              "修好取数链后重跑预览，禁止带着这一盲区进入全量渲染。")
         return 3
     if not args.density_only and capture_count == 0:
         print("\nPREVIEW FAILED: 零截图，字幕安全区未被实测 —— "
@@ -1882,6 +2610,29 @@ def main():
         print("\nPREVIEW FAILED: 容器溢出判据无从裁定（阈值断链/取数未跑成）—— "
               "按点名成因修复后重跑；确需带此盲区进入渲染，用 --accept-bar-overflow-untested "
               "显式放行（会留痕）。")
+        return 3
+    if cue_status == gs.UNTESTED and not args.accept_cue_reveal_untested:
+        print("\nPREVIEW FAILED: CUE 揭示时序判据无从裁定（阈值断链/取数未跑成）—— "
+              "按点名成因修复后重跑；确需带此盲区进入渲染，用 --accept-cue-reveal-untested "
+              "显式放行（会留痕）。")
+        return 3
+    if cue_accept_record_failed:
+        print("\nPREVIEW FAILED: CUE 揭示时序判据已显式放行，但 accepted_untested 留痕写入失败——"
+              "没有留痕不得放行，修复写盘后重跑。")
+        return 3
+    if comp_status == gs.UNTESTED:
+        print("\nPREVIEW FAILED: 画布尺寸未确认（capture_manifest.composition_size 缺失或无效）—— "
+              "视口与画布可能不符，本预览读数不得作数；修复画布声明或重跑预览。")
+        return 3
+    if driver_status == gs.UNTESTED:
+        print("\nPREVIEW FAILED: 时间轴不可驱动或驱动状态未确认"
+              "（capture_manifest.timeline_driver 缺失/非 ok）—— "
+              "采样时刻未真正 seek，本预览读数不得作数；修复时间轴驱动后重跑预览。")
+        return 3
+    if assets_status == gs.UNTESTED:
+        print("\nPREVIEW FAILED: 引用素材无法定位或状态未确认"
+              "（capture_manifest.missing_assets 非空/缺失）—— "
+              "画面元素缺失，本预览读数不得作数；补齐素材或修正引用后重跑预览。")
         return 3
     return 0
 

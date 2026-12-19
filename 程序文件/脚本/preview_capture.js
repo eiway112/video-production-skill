@@ -19,23 +19,60 @@ const http = require('http');
 const CHROME_PATH = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 
 const FALLBACK_SIZE = { width: 1920, height: 1080 };
+const SIZE_SOURCE = {
+    ATTR: 'data-width/data-height',
+    BODY: 'body CSS width/height 字面声明',
+    MISSING: '未声明（回落横屏基线）',
+    HALF: '半声明（仅一维，回落横屏基线）',
+    INVALID: '非法（非正数或非数字，回落横屏基线）',
+    READ_FAILED: '读失败（回落横屏基线）',
+};
+
+function _fallbackCompositionSize(source) {
+    return { width: FALLBACK_SIZE.width, height: FALLBACK_SIZE.height,
+             source: source, valid: false };
+}
+
+function _parsePositiveInt(raw, allowPx) {
+    let s = String(raw == null ? '' : raw).trim();
+    if (allowPx) {
+        if (!s.endsWith('px')) return null;
+        s = s.slice(0, -2).trim();
+    }
+    if (!/^[+-]?\d+$/.test(s)) return null;
+    const n = parseInt(s, 10);
+    return n > 0 ? n : null;
+}
 
 function readCompositionSize(htmlPath) {
     let html;
     try {
         html = fs.readFileSync(htmlPath, 'utf-8');
     } catch (e) {
-        return FALLBACK_SIZE;
+        return _fallbackCompositionSize(SIZE_SOURCE.READ_FAILED);
     }
-    let m = html.match(/data-width="(\d+)"[^>]*data-height="(\d+)"/);
-    if (!m) {
-        m = html.match(/body\s*\{[^}]*width\s*:\s*(\d+)px[^}]*height\s*:\s*(\d+)px/);
+    const attrW = html.match(/data-width\s*=\s*"([^"]*)"/);
+    const attrH = html.match(/data-height\s*=\s*"([^"]*)"/);
+    if (attrW || attrH) {
+        if (!(attrW && attrH)) return _fallbackCompositionSize(SIZE_SOURCE.HALF);
+        const width = _parsePositiveInt(attrW[1], false);
+        const height = _parsePositiveInt(attrH[1], false);
+        if (width === null || height === null) return _fallbackCompositionSize(SIZE_SOURCE.INVALID);
+        return { width: width, height: height, source: SIZE_SOURCE.ATTR, valid: true };
     }
-    if (!m) return FALLBACK_SIZE;
-    const width = parseInt(m[1], 10);
-    const height = parseInt(m[2], 10);
-    if (!(width > 0 && height > 0)) return FALLBACK_SIZE;
-    return { width, height };
+    const bodyBlock = html.match(/body\s*\{([^}]*)\}/);
+    if (bodyBlock) {
+        const bw = bodyBlock[1].match(/(?:^|[;\s])width\s*:\s*([^;}\s]+)/);
+        const bh = bodyBlock[1].match(/(?:^|[;\s])height\s*:\s*([^;}\s]+)/);
+        if (bw || bh) {
+            if (!(bw && bh)) return _fallbackCompositionSize(SIZE_SOURCE.HALF);
+            const width = _parsePositiveInt(bw[1], true);
+            const height = _parsePositiveInt(bh[1], true);
+            if (width === null || height === null) return _fallbackCompositionSize(SIZE_SOURCE.INVALID);
+            return { width: width, height: height, source: SIZE_SOURCE.BODY, valid: true };
+        }
+    }
+    return _fallbackCompositionSize(SIZE_SOURCE.MISSING);
 }
 
 /**
@@ -679,11 +716,318 @@ async function measureBoxOverlap(page, opts, fallbackWindows) {
     };
 }
 
+async function measureCueRevealSync(page, opts) {
+    return await page.evaluate(({ preSeconds, postSeconds, visibleOpacityMin, fallbackWindows }) => {
+        const cueMap = window.__cueRevealMap || window.C;
+        const tBlock = window.T;
+        const sBlock = window.S;
+        const targets = Array.from(document.querySelectorAll('[data-cue-at]'));
+        const out = {
+            has_timeline: false,
+            has_cue_map: !!cueMap,
+            time_src: 'none',
+            declarations: targets.length,
+            keys: targets.map(el => {
+                const sceneEl = el.closest('[data-scene-id]');
+                const sid = sceneEl ? sceneEl.getAttribute('data-scene-id') : null;
+                return sid + ':' + el.getAttribute('data-cue-at').trim();
+            }),
+            nodes: [],
+        };
+        if (!targets.length) return out;
+        if (!cueMap || typeof cueMap !== 'object') {
+            out.fatal = 'cue_map_unavailable';
+            return out;
+        }
+        const normId = v => String(v == null ? '' : v).replace(/^s/i, '');
+        const sidOf = el => {
+            const sceneEl = el.closest('[data-scene-id]');
+            return sceneEl ? sceneEl.getAttribute('data-scene-id') : null;
+        };
+        const missingKeys = [];
+        for (const el of targets) {
+            const sid = sidOf(el);
+            const cue = el.getAttribute('data-cue-at').trim();
+            const key = sid + ':' + cue;
+            const rel = cueMap[key];
+            if (typeof rel !== 'number' || !Number.isFinite(rel)) {
+                missingKeys.push({
+                    scene: sid, cue, key,
+                    selector: el.id ? '#' + el.id : el.tagName.toLowerCase(),
+                    action: (() => {
+                        const raw = el.getAttribute('data-cue-action');
+                        return (raw == null || raw.trim() === '') ? 'reveal' : raw.trim();
+                    })(),
+                    status: 'FAIL', reason: 'cue_key_missing',
+                });
+            }
+        }
+        if (missingKeys.length) {
+            out.nodes = missingKeys;
+            return out;
+        }
+
+        const root = document.querySelector('[data-composition-id]');
+        const rootId = root ? root.getAttribute('data-composition-id') : null;
+        const rootDuration = root ? parseFloat(root.getAttribute('data-duration')) : NaN;
+        const reg = window.__timelines || {};
+        const regKeys = Object.keys(reg).filter(k => reg[k] && typeof reg[k].seek === 'function');
+        let tl = null;
+        let timelineKey = null;
+        if (rootId && reg[rootId] && typeof reg[rootId].seek === 'function') {
+            tl = reg[rootId];
+            timelineKey = rootId;
+        } else if (!rootId && regKeys.length === 1) {
+            timelineKey = regKeys[0];
+            tl = reg[timelineKey];
+        } else if (!rootId && window.tl && typeof window.tl.seek === 'function') {
+            tl = window.tl;
+            timelineKey = 'window.tl';
+        } else if (!rootId && window.__timeline && typeof window.__timeline.seek === 'function') {
+            tl = window.__timeline;
+            timelineKey = 'window.__timeline';
+        }
+        const timelineDuration = tl && typeof tl.duration === 'function'
+            ? Number(tl.duration()) : NaN;
+        out.has_timeline = !!tl;
+        out.timeline_key = timelineKey;
+        if (!tl) {
+            out.status_hint = 'timeline_unavailable';
+            return out;
+        }
+
+        const targetSids = targets.map(sidOf);
+        const sHit = sid => Array.isArray(sBlock)
+            ? sBlock.find(s => normId(s.scene_id) === normId(sid)) : null;
+        const tHit = sid => {
+            if (!tBlock || typeof tBlock !== 'object') return null;
+            const key = [sid, 's' + normId(sid), normId(sid)]
+                .find(k => typeof tBlock[k] === 'number');
+            return key ? { start: Number(tBlock[key]), key } : null;
+        };
+        const cHit = sid => Array.isArray(fallbackWindows)
+            ? fallbackWindows.find(s => normId(s.scene_id) === normId(sid)) : null;
+        let source = null;
+        if (targetSids.every(sid => sid != null && sHit(sid))) source = 'S-block';
+        else if (targetSids.every(sid => sid != null && tHit(sid))) source = 'T-block';
+        else if (targetSids.every(sid => sid != null && cHit(sid))) source = 'config-scenes';
+        out.time_src = source || 'none';
+
+        function sceneWindow(sid) {
+            if (source === 'S-block') {
+                const hit = sHit(sid);
+                return hit ? { start: Number(hit.start), end: Number(hit.end), src: source } : null;
+            }
+            if (source === 'T-block') {
+                const hit = tHit(sid);
+                if (!hit) return null;
+                const start = hit.start;
+                const next = Object.keys(tBlock)
+                    .map(k => Number(tBlock[k]))
+                    .filter(v => Number.isFinite(v) && v > start + 0.001)
+                    .sort((a, b) => a - b)[0];
+                const end = Number.isFinite(next) ? next
+                    : (Number.isFinite(rootDuration) ? rootDuration : timelineDuration);
+                return { start, end: Number.isFinite(end) ? end : null, src: source };
+            }
+            if (source === 'config-scenes') {
+                const hit = cHit(sid);
+                return hit ? { start: Number(hit.start), end: Number(hit.end), src: source } : null;
+            }
+            return null;
+        }
+
+        function effective(el) {
+            let opacity = 1;
+            let displayNone = false;
+            const ownStyle = getComputedStyle(el);
+            let cssVisible = ownStyle.visibility !== 'hidden' && ownStyle.visibility !== 'collapse';
+            for (let n = el; n; n = n.parentElement) {
+                const cs = getComputedStyle(n);
+                const o = parseFloat(cs.opacity);
+                if (Number.isFinite(o)) opacity *= o;
+                if (cs.display === 'none') {
+                    cssVisible = false;
+                    displayNone = true;
+                }
+            }
+            const rect = el.getBoundingClientRect();
+            const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+            const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+            const w = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+            const h = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+            return { opacity, css_visible: cssVisible, display_none: displayNone, area: w * h };
+        }
+
+        const STYLE_PROPS = [
+            ['background-color', 'backgroundColor'], ['background-image', 'backgroundImage'],
+            ['color', 'color'], ['border-top-color', 'borderTopColor'],
+            ['border-right-color', 'borderRightColor'],
+            ['border-bottom-color', 'borderBottomColor'],
+            ['border-left-color', 'borderLeftColor'],
+            ['border-top-width', 'borderTopWidth'], ['border-right-width', 'borderRightWidth'],
+            ['border-bottom-width', 'borderBottomWidth'],
+            ['border-left-width', 'borderLeftWidth'],
+            ['box-shadow', 'boxShadow'], ['text-shadow', 'textShadow'],
+            ['outline-color', 'outlineColor'], ['outline-width', 'outlineWidth'],
+            ['transform', 'transform'], ['filter', 'filter'],
+            ['font-weight', 'fontWeight'], ['letter-spacing', 'letterSpacing'],
+            ['text-decoration-line', 'textDecorationLine'], ['opacity', 'opacity'],
+        ];
+        function visualSignature(el) {
+            const cs = getComputedStyle(el);
+            const sig = {};
+            for (const [cssName, propName] of STYLE_PROPS) {
+                let v = '';
+                if (cs) {
+                    if (typeof cs.getPropertyValue === 'function') {
+                        v = cs.getPropertyValue(cssName);
+                    }
+                    if ((v === '' || v == null) && cs[propName] !== undefined) {
+                        v = cs[propName];
+                    }
+                }
+                sig[propName] = (v == null) ? '' : String(v);
+            }
+            return sig;
+        }
+        function changedSignatureProps(preSig, postSig) {
+            const changed = [];
+            for (const k of Object.keys(preSig)) {
+                if (preSig[k] !== postSig[k]) changed.push(k);
+            }
+            return changed;
+        }
+
+        function seek(t) {
+            tl.pause();
+            tl.seek(t, false);
+            if (window.gsap && gsap.ticker) gsap.ticker.tick();
+        }
+
+        for (const el of targets) {
+            const sid = sidOf(el);
+            const cue = el.getAttribute('data-cue-at').trim();
+            const key = sid + ':' + cue;
+            const rawAction = el.getAttribute('data-cue-action');
+            const action = (rawAction == null || rawAction.trim() === '')
+                ? 'reveal' : rawAction.trim();
+            const base = {
+                scene: sid,
+                cue,
+                key,
+                selector: el.id ? '#' + el.id : el.tagName.toLowerCase(),
+                action,
+            };
+            const rel = cueMap[key];
+            if (typeof rel !== 'number' || !Number.isFinite(rel)) {
+                out.nodes.push({ ...base, status: 'FAIL', reason: 'cue_key_missing' });
+                continue;
+            }
+            if (!['present', 'reveal', 'emphasis'].includes(action)) {
+                out.nodes.push({ ...base, status: 'UNTESTED', reason: 'unknown_cue_action' });
+                continue;
+            }
+            const win = sceneWindow(sid);
+            if (!win || !Number.isFinite(win.start) || !Number.isFinite(win.end)) {
+                out.nodes.push({ ...base, status: 'UNTESTED', reason: 'time_source_unavailable' });
+                continue;
+            }
+            const cueAt = win.start + rel;
+            if (cueAt < win.start - 0.001 || cueAt > win.end + 0.001) {
+                out.nodes.push({ ...base, status: 'FAIL', reason: 'cue_outside_scene',
+                                 cue_at: cueAt, scene_start: win.start, scene_end: win.end,
+                                 time_src: win.src });
+                continue;
+            }
+            if (rel <= 0.001) {
+                out.nodes.push({ ...base, status: 'UNTESTED', reason: 'cue_at_scene_start',
+                                 cue_at: cueAt, scene_start: win.start, scene_end: win.end,
+                                 time_src: win.src });
+                continue;
+            }
+            if (cueAt - preSeconds < win.start - 0.001) {
+                out.nodes.push({ ...base, status: 'UNTESTED', reason: 'insufficient_pre_window',
+                                 cue_at: cueAt, pre_at: cueAt - preSeconds, post_at: cueAt + postSeconds,
+                                 scene_start: win.start, scene_end: win.end, time_src: win.src });
+                continue;
+            }
+            if (cueAt + postSeconds > win.end + 0.001) {
+                out.nodes.push({ ...base, status: 'UNTESTED', reason: 'insufficient_post_window',
+                                 cue_at: cueAt, pre_at: cueAt - preSeconds, post_at: cueAt + postSeconds,
+                                 scene_start: win.start, scene_end: win.end, time_src: win.src });
+                continue;
+            }
+            const preAt = cueAt - preSeconds;
+            const postAt = cueAt + postSeconds;
+            seek(preAt);
+            const before = effective(el);
+            const preSig = action === 'emphasis' ? visualSignature(el) : null;
+            seek(postAt);
+            const after = effective(el);
+            const postSig = action === 'emphasis' ? visualSignature(el) : null;
+            if (before.area <= 0 && after.area <= 0 && !after.display_none) {
+                out.nodes.push({ ...base, status: 'UNTESTED', reason: 'no_layout_box',
+                                 cue_at: cueAt, pre_at: preAt, post_at: postAt,
+                                 time_src: win.src });
+                continue;
+            }
+            const preVisible = before.css_visible && before.area > 0 && before.opacity >= visibleOpacityMin;
+            const postVisible = after.css_visible && after.area > 0 && after.opacity >= visibleOpacityMin;
+            let changedProps = [];
+            if (action === 'emphasis') {
+                changedProps = changedSignatureProps(preSig, postSig);
+                if (Math.abs(before.area - after.area) > 0.5 && !changedProps.includes('area')) {
+                    changedProps.push('area');
+                }
+            }
+            let status, reason;
+            if (action === 'reveal') {
+                status = preVisible || !postVisible ? 'FAIL' : 'PASS';
+                reason = preVisible ? 'visible_before_cue'
+                    : (!postVisible ? 'not_visible_at_cue' : '');
+            } else if (action === 'present') {
+                if (!preVisible) { status = 'FAIL'; reason = 'not_present_before_cue'; }
+                else if (!postVisible) { status = 'FAIL'; reason = 'not_visible_at_cue'; }
+                else { status = 'PASS'; reason = ''; }
+            } else {
+                if (!preVisible) { status = 'FAIL'; reason = 'not_present_before_cue'; }
+                else if (!postVisible) { status = 'FAIL'; reason = 'not_visible_at_cue'; }
+                else if (!changedProps.length) { status = 'FAIL'; reason = 'emphasis_not_observed'; }
+                else { status = 'PASS'; reason = ''; }
+            }
+            const node = {
+                ...base, status, reason, cue_at: cueAt, pre_at: preAt, post_at: postAt,
+                pre_opacity: before.opacity,
+                post_opacity: after.opacity,
+                pre_area: before.area,
+                post_area: after.area,
+                pre_css_visible: before.css_visible,
+                post_css_visible: after.css_visible,
+                pre_display_none: before.display_none,
+                post_display_none: after.display_none,
+                pre_visible: preVisible,
+                post_visible: postVisible,
+                time_src: win.src,
+            };
+            if (action === 'emphasis') node.changed_props = changedProps;
+            out.nodes.push(node);
+        }
+        return out;
+    }, {
+        preSeconds: opts.preSeconds,
+        postSeconds: opts.postSeconds,
+        visibleOpacityMin: opts.visibleOpacityMin,
+        fallbackWindows: opts.fallbackWindows || [],
+    });
+}
+
 async function main() {
     const args = process.argv.slice(2);
     if (args.length < 3) {
         console.error('Usage: node preview_capture.js <html_path> <config_path> <output_dir> '
-            + '[--fit-min-cpl=N] [--fit-min-lines=N] [--fit-min-chars=N]');
+            + '[--fit-min-cpl=N] [--fit-min-lines=N] [--fit-min-chars=N] '
+            + '[--cue-pre-seconds=N] [--cue-post-seconds=N] [--cue-visible-opacity=N]');
         process.exit(1);
     }
 
@@ -710,6 +1054,11 @@ async function main() {
     // 盒相交的几何地板同样**不给 JS 侧缺省值**：缺省即"调用方忘了接线"，
     // 那种形态必须显式暴露成未测，而不是静默按某个数字跑出一张看起来完整的候选表。
     const overlapMinAreaPx = flagNumber('--overlap-min-px=');
+    const cueRevealOpts = {
+        preSeconds: flagNumber('--cue-pre-seconds='),
+        postSeconds: flagNumber('--cue-post-seconds='),
+        visibleOpacityMin: flagNumber('--cue-visible-opacity='),
+    };
 
     // 额外时刻（--extra-times=62.5,88）：绝对秒，逐枚全幅截图。
     // 刻意不判"属于哪一场"——调用方问的是"这个时刻画面对不对"，
@@ -802,7 +1151,7 @@ async function main() {
     console.log(`HTTP server: http://127.0.0.1:${port}`);
 
     let browser;
-    const manifest = { scenes: [], errors: [] };
+    const manifest = { scenes: [], errors: [], composition_size: compositionSize };
     if (extraTimes.length) manifest.custom_frames = [];
 
     // Use D: drive for Chrome profile (avoids C: drive accumulation)
@@ -825,7 +1174,14 @@ async function main() {
 
         const page = await browser.newPage();
         await page.setViewport({ width: compositionSize.width, height: compositionSize.height });
-        console.log(`Viewport: ${compositionSize.width}x${compositionSize.height} (composition)`);
+        const sizeOrigin = compositionSize.valid
+            ? 'composition'
+            : (`回落 ${compositionSize.source}`);
+        console.log(`Viewport: ${compositionSize.width}x${compositionSize.height} (${sizeOrigin})`);
+        if (!compositionSize.valid) {
+            console.log(`WARNING: 画布尺寸未确认（来源：${compositionSize.source}），`
+                + `按回落视口 ${compositionSize.width}x${compositionSize.height} 采样`);
+        }
 
         const url = `http://127.0.0.1:${port}/${encodeURIComponent(htmlFile)}`;
         console.log(`Loading: ${url}`);
@@ -837,6 +1193,61 @@ async function main() {
 
         if (!gsapOk) {
             console.log('WARNING: GSAP not available, will capture initial frame only');
+        }
+
+        // 时间轴驱动与引用素材状态写进 manifest（2026-12-18 A2 修复批）：
+        // 旧实现无 GSAP/驱动只打警告仍 rc0、引用素材缺失不暴露，上游无从判未测。
+        let driverInfo;
+        try {
+            driverInfo = await readTimelineDriver(page);
+        } catch (e) {
+            driverInfo = { status: 'seek_error', via: null, error: String((e && e.message) || e) };
+        }
+        manifest.timeline_driver = driverInfo;
+        console.log(`Timeline driver: ${driverInfo.status}`
+            + (driverInfo.via ? ` (via ${driverInfo.via})` : ''));
+        const assetScan = scanReferencedAssets(htmlPath);
+        manifest.missing_assets = assetScan.missing;
+        manifest.referenced_assets = assetScan.referenced;
+        if (assetScan.error) {
+            console.log(`WARNING: 引用素材扫描读文件失败：${assetScan.error}`);
+        } else if (assetScan.missing.length) {
+            console.log(`WARNING: 引用素材无法定位 ${assetScan.missing.length} 项：`
+                + assetScan.missing.slice(0, 8).join(', '));
+        }
+
+        const cueMissing = Object.entries(cueRevealOpts)
+            .filter(([, v]) => v === null).map(([k]) => k);
+        if (cueMissing.length) {
+            manifest.cue_reveal_sync = {
+                status_hint: 'thresholds_not_passed',
+                missing: cueMissing,
+                declarations: 0,
+                nodes: [],
+            };
+            console.log(`  [CUE-REVEAL] 取数未跑：调用方未传阈值 ${cueMissing.join(', ')}`);
+        } else {
+            try {
+                const cueSync = await measureCueRevealSync(page, {
+                    ...cueRevealOpts,
+                    fallbackWindows: scenes.map(s => ({
+                        ...s,
+                        start: Number(s.start) + coverDuration,
+                        end: Number(s.end) + coverDuration,
+                    })),
+                });
+                manifest.cue_reveal_sync = cueSync;
+                console.log(`  [CUE-REVEAL] 时刻源=${cueSync.time_src || 'none'} `
+                    + `声明 ${cueSync.declarations} 条，节点 ${(cueSync.nodes || []).length} 个`);
+            } catch (e) {
+                manifest.cue_reveal_sync = {
+                    status_hint: 'measure_failed',
+                    error: String((e && e.message) || e),
+                    declarations: 0,
+                    nodes: [],
+                };
+                console.error(`  [CUE-REVEAL] 取数异常: ${(e && e.message) || e}`);
+            }
         }
 
         // Capture screenshots for each scene
@@ -1036,6 +1447,108 @@ async function main() {
     }
 }
 
+// ── 时间轴驱动与引用素材取数（2026-12-18 A2 修复批）──
+// 旧实现只在 GSAP 缺失时打一行警告，仍以初始帧 rc0；引用素材缺失也不暴露，上游
+// 无从把未 seek / 画面缺件读成未测。驱动两腿与 content_vacuum_precheck 探针同形
+// （全局 tl 或 window.__timelines 单一条目且 pause/seek 可用）；引用素材与
+// relative_asset_refs 同口径（属性 src/href/poster、CSS url()、srcset，均去
+// <a href> 导航、协议头/data URI/绝对路径与 data URI 内逗号不切），只判项目目录内是否在位。
+function srcsetUrls(srcset) {
+    const urls = [];
+    let i = 0;
+    const n = srcset.length;
+    while (i < n) {
+        while (i < n && (/\s/.test(srcset[i]) || srcset[i] === ',')) i += 1;
+        if (i >= n) break;
+        let j = i;
+        while (j < n && !/\s/.test(srcset[j])) j += 1;
+        let url = srcset.slice(i, j);
+        i = j;
+        if (url.endsWith(',')) {
+            url = url.replace(/,+$/, '');
+            if (url) urls.push(url);
+            continue;
+        }
+        if (url) urls.push(url);
+        const k = srcset.indexOf(',', i);
+        i = k === -1 ? n : k + 1;
+    }
+    return urls;
+}
+
+function scanReferencedAssets(htmlPath) {
+    let html;
+    try {
+        html = fs.readFileSync(htmlPath, 'utf-8');
+    } catch (e) {
+        return { referenced: [], missing: [], error: String((e && e.message) || e) };
+    }
+    const htmlDir = path.dirname(htmlPath);
+    const body = html.replace(/<a\b[^>]*>/gi, '');
+    const re = /(?:src|href|poster)\s*=\s*["'](?!https?:|data:|file:|blob:|mailto:|tel:|javascript:|\/)([^"'#?]+)|url\(\s*["']?(?!https?:|data:|file:|blob:|mailto:|tel:|javascript:|\/)([^"')\s#?]+)|srcset\s*=\s*["']([^"']+)["']/gi;
+    const skipRe = /^(?:https?:|data:|file:|blob:|mailto:|tel:|javascript:|\/\/|\/)/i;
+    const refs = [];
+    let m;
+    while ((m = re.exec(body)) !== null) {
+        let rawVals;
+        if (m[3] !== undefined) rawVals = srcsetUrls(m[3]);
+        else rawVals = [m[1] !== undefined ? m[1] : m[2]];
+        for (let raw of rawVals) {
+            if (!raw) continue;
+            if (skipRe.test(String(raw).trim())) continue;
+            let ref = raw;
+            try { ref = decodeURIComponent(ref); } catch (e) { /* keep raw */ }
+            ref = ref.trim();
+            while (ref.startsWith('./')) ref = ref.slice(2);
+            if (ref && !refs.includes(ref)) refs.push(ref);
+        }
+    }
+    const missing = [];
+    for (const ref of refs) {
+        const resolved = path.resolve(htmlDir, ref);
+        const rel = path.relative(htmlDir, resolved);
+        const inside = !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+        let ok = false;
+        if (inside) {
+            try { ok = fs.statSync(resolved).isFile(); } catch (e) { ok = false; }
+        }
+        if (!ok) missing.push(ref);
+    }
+    return { referenced: refs, missing: missing };
+}
+
+async function readTimelineDriver(page) {
+    return await page.evaluate(() => {
+        function pickDriver() {
+            if (typeof tl !== 'undefined' && tl && typeof tl.pause === 'function'
+                && typeof tl.seek === 'function') {
+                return { driver: tl, via: 'tl' };
+            }
+            const reg = window.__timelines || {};
+            const ks = Object.keys(reg).filter((k) => reg[k]
+                && typeof reg[k].pause === 'function'
+                && typeof reg[k].seek === 'function');
+            if (ks.length === 1) return { driver: reg[ks[0]], via: '__timelines[' + ks[0] + ']' };
+            return null;
+        }
+        const picked = pickDriver();
+        if (!picked) {
+            const hasPartialTl = (typeof tl !== 'undefined' && tl
+                && typeof tl.pause === 'function');
+            return { status: hasPartialTl ? 'seek_error' : 'no_driver', via: null };
+        }
+        try {
+            picked.driver.pause();
+            picked.driver.seek(0, false);
+            if (typeof gsap !== 'undefined' && gsap.ticker) gsap.ticker.tick();
+            return { status: 'ok', via: picked.via };
+        } catch (e) {
+            return { status: 'seek_error', via: picked.via,
+                     error: String((e && e.message) || e) };
+        }
+    });
+}
+
 // 取数函数对外导出：普查/探针经 require 复用同一份实现，禁止拷贝第二份取数面。
 // main 仅在直接执行时自启（被 require 时不自跑浏览器）。
 if (require.main === module) {
@@ -1047,6 +1560,7 @@ if (require.main === module) {
 
 module.exports = {
     measureTextFit, measureBarOverflow, measureLayoutFill, measureBoxOverlap,
-    computeSampleState,
+    measureCueRevealSync, computeSampleState, readCompositionSize,
+    scanReferencedAssets, readTimelineDriver,
 };
 

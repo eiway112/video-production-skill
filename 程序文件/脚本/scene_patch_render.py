@@ -143,6 +143,7 @@ _QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\'')
 _HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{3,8}$')
 _IDENT_RE = re.compile(r'([#.])([A-Za-z0-9_-]+)')
 _T_REF_RE = re.compile(r'\bT\s*(?:\.\s*([A-Za-z_]\w*)|\[\s*["\']([A-Za-z_]\w*)["\']\s*\])')
+_CUE_AT_SCENE_RE = re.compile(r'\bcueAt\s*\(\s*(["\'])([^"\']+)\1\s*,')
 
 
 def strip_js_comments(src):
@@ -176,6 +177,61 @@ def strip_js_comments(src):
                 state = None
             i += 1
     return "".join(out)
+
+
+def _canonical_js_text(src):
+    """去注释并归一字符串外空白，但保留字符串/模板原文与换行（ASI 安全）。"""
+    out, i, n, state = [], 0, len(src), None
+    pending_space = False
+    while i < n:
+        c = src[i]
+        if state is not None:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(src[i + 1])
+                i += 2
+                continue
+            if c == state:
+                state = None
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            while i < n and src[i] not in "\r\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                i += 1
+            i += 2
+            pending_space = True
+            continue
+        if c in "\r\n":
+            while i < n and src[i] in " \t\r\n\f\v":
+                i += 1
+            pending_space = False
+            if out and out[-1] != "\n":
+                out.append("\n")
+            continue
+        if c in " \t\f\v":
+            pending_space = True
+            i += 1
+            continue
+        if c in "'\"`":
+            if pending_space and out and out[-1] not in "\n ":
+                out.append(" ")
+            pending_space = False
+            state = c
+            out.append(c)
+            i += 1
+            continue
+        if pending_space:
+            if out and out[-1] not in "\n ":
+                out.append(" ")
+            pending_space = False
+        out.append(c)
+        i += 1
+    return "".join(out).strip()
 
 
 def _norm_js(text):
@@ -382,19 +438,32 @@ def attribute_statement(stmt, blocks, outside):
         if len(call["args"]) < need:
             return set(), f"append-position(:{stmt[:70]})"
 
-    anchors = {a or b for a, b in _T_REF_RE.findall(stmt)}
+    anchors = {("T", a or b) for a, b in _T_REF_RE.findall(stmt)}
+    for m in _CUE_AT_SCENE_RE.finditer(stmt):
+        anchors.add(("cueAt", m.group(2).strip()))
     if not anchors:
         return set(), f"no-time-anchor(:{stmt[:70]})"
-    stray = sorted(anchors - targets)
+    stray = sorted({s for _, s in anchors} - targets)
     if stray:
-        return set(), (f"anchor-outside-target({', '.join('T.' + s for s in stray)}"
+        kinds = {s: set() for s in stray}
+        for kind, s in anchors:
+            if s in kinds:
+                kinds[s].add(kind)
+        labels = []
+        for s in stray:
+            for kind in sorted(kinds[s]):
+                labels.append(("T." + s) if kind == "T" else ("cueAt:" + s))
+        return set(), (f"anchor-outside-target({', '.join(labels)}"
                        f"∉{','.join(sorted(targets))})")
     return targets, None
 
 
+def _raw_script_text(html):
+    return "\n".join(re.findall(r'<script(?:\s[^>]*)?>([\s\S]*?)</script>', html))
+
+
 def _all_script_text(html):
-    return strip_js_comments(
-        "\n".join(re.findall(r'<script(?:\s[^>]*)?>([\s\S]*?)</script>', html)))
+    return strip_js_comments(_raw_script_text(html))
 
 
 def script_attribution_map(html):
@@ -475,6 +544,7 @@ def extract_fingerprints(html, config, narration_path):
     script_hash = _sha256(
         "\n".join(re.findall(r'<script(?:\s[^>]*)?>([\s\S]*?)</script>', html))
         + "|" + "|".join(re.findall(r'<script\b[^>]*\bsrc="([^"]*)"', html)))
+    script_code_hash = _sha256(_canonical_js_text(_raw_script_text(html)))
 
     cfg_render = {k: config.get(k) for k in
                   ("video_duration", "fps", "resolution", "cover_duration", "timeline")}
@@ -489,6 +559,7 @@ def extract_fingerprints(html, config, narration_path):
         "outside_scene_hash": outside_scene_hash(html),
         "style_hash": style_hash,
         "script_hash": script_hash,
+        "script_code_hash": script_code_hash,
         "config_hash": config_hash,
         "narration_hash": narration_hash,
         "script_attribution": script_attribution_map(html),
@@ -853,13 +924,17 @@ class PatchRenderer:
         # （2026-10-26 效率批 3）。任一改动语句无从归属即点名退回全量。
         script_scenes = set()
         if cur["script_hash"] != base.get("script_hash"):
-            base_map = base.get("script_attribution")
-            if not isinstance(base_map, dict):
-                return full("sidecar-no-script-attribution")
-            script_scenes, script_err = diff_script_attribution(
-                base_map, cur["script_attribution"])
-            if script_err:
-                return full(script_err)
+            base_code = base.get("script_code_hash")
+            code_unchanged = (isinstance(base_code, str) and bool(base_code)
+                               and cur.get("script_code_hash") == base_code)
+            if not code_unchanged:
+                base_map = base.get("script_attribution")
+                if not isinstance(base_map, dict):
+                    return full("sidecar-no-script-attribution")
+                script_scenes, script_err = diff_script_attribution(
+                    base_map, cur["script_attribution"])
+                if script_err:
+                    return full(script_err)
 
         # 帧网格：总帧数必须与时长×fps吻合（拼接前提）。
         # 2026-10-21 审计批：容差由 0 放宽到 1 帧。ffprobe 的 nb_frames 与

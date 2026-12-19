@@ -340,14 +340,30 @@ tl.fromTo("#sNl1", { scaleX:0, opacity:0 }, { scaleX:1, opacity:0.3, duration:1.
 <div id="scene3" class="scene" data-scene-id="s3" data-scene-entry="gsap" data-scene-subtitle-safe="true">
   <div class="card" data-cue-at="耐火极限">…</div>
   <div class="card" data-cue-at="双空腔">…</div>
+  <div class="base" data-cue-at="耐火极限" data-cue-action="present">…</div>
 </div>
 ```
+
+**动作声明（2026-12-18 A3，默认旧写法零迁移）**：元素可写 `data-cue-action`，缺省为 `reveal`：
+
+| 动作 | 含义 | 预览门禁判据 |
+|---|---|---|
+| `reveal`（缺省） | CUE 前隐藏、CUE 时首次揭示；旧 `data-cue-at` 语义不变 | 前帧可见→FAIL `visible_before_cue`；CUE 后不可见→FAIL `not_visible_at_cue` |
+| `present` | 底图/容器等对象 CUE 前后都在场，不要求样式变化 | 前帧不在场或 CUE 后不可见→FAIL（`not_present_before_cue`/`not_visible_at_cue`） |
+| `emphasis` | 已在场对象在 CUE 时做焦点强调（不透明度/颜色/边框/阴影/几何等可测变化） | 前帧不在场→FAIL；CUE 后无任何可测变化→FAIL `emphasis_not_observed`（不得把“在场”当强调） |
+
+未知 `data-cue-action` 值：preflight ERROR，预览取数判 UNTESTED。动作是声明契约，不改变布局、配色或阈值；`data-cue-at` 本身不承担强调语义，只有显式 `emphasis` 才按变化量判。
+
+**匹配片段声明（2026-12-18 A3，单源维护）**：`data-cue-at` 始终是业务概念/画面与脚本引用键（CUE-MAP 键仍为 `场景:概念`）；当业务概念与 ASR 对齐流里的可匹配片段不同时，只在元素上额外写一次 `data-cue-match`，例如 `data-cue-at="减振垫" data-cue-match="加减"`。脚本、分镜不得另抄第二份匹配片段；不写 `data-cue-match` 时等价于 `match = data-cue-at`，旧语法语义不变。preflight 按匹配片段核对该场旁白可定位；timeline 按匹配片段从同一份对齐记录解析时刻，键仍用概念词。解析报告与同源普查行携带 `证据等级=word_char|word_char_ambiguous|sentence_downgraded|sentence_legacy`：句级降级（含插值字符降级）不得读成词级实测，短语多次出现进预览 `UNTESTED` 而非“唯一词级实测”；CUE-MAP 渲染 HTML 只写键与数值，档位/证据等级等非执行诊断注记不写回渲染面（见预览验证记录与同源报告行）。
 
 **不要在 HTML 里写时刻**。定界块由 timeline 步按音频实测**整块再生成**，落在构造 timeline 的 `<script>` 体内（幂等：每次从实测值重写，不做算术叠加，所以改语速、重跑 timeline 都不会让时刻漂移）：
 
 ```javascript
 /* CUE-MAP-START — 由 timeline 步按音频实测再生成，勿手改 */
-var C = { "s3:耐火极限": 12.486, "s3:双空腔": 18.02 };
+var C = {
+  "s3:耐火极限": 12.486,
+  "s3:双空腔": 18.02,
+};
 /* CUE-MAP-END */
 ```
 
@@ -1032,7 +1048,8 @@ tl.to(st, { w: 3.0, duration: 2.4, ease: "power1.inOut", onUpdate: function () {
 - [ ] 装饰层 opacity ≥ 0.08
 - [ ] GSAP 只有一个 `tl`（paused:true）
 - [ ] 内容场景的动画时间位全部写成 `T.sN + offset`，除封面窗口（0–3s）外无裸数字时间位（§3.0）
-- [ ] 若挂了 `data-cue-at`：词逐字在该场旁白里、属性在带 `data-scene-id` 的 div 内、tween 写成 `T.sN + C["sN:词"]`，且 `CUE-MAP` 块未被手工编辑（§3.6）
+- [ ] 若挂了 `data-cue-at`：词逐字在该场旁白里（业务概念与 ASR 匹配片段不同时只写一次 `data-cue-match`）、属性在带 `data-scene-id` 的 div 内、tween 写成 `T.sN + C["sN:词"]`，且 `CUE-MAP` 块未被手工编辑（§3.6）
+- [ ] 若用 `data-cue-action`：底图/容器用 `present`，已在场强调用 `emphasis` 并确有可测视觉变化，缺省 `reveal` 保持旧语义（§3.6）
 - [ ] 挂了 cue 的元素，点亮是"亮住不灭 + 下一锚让位"形态而非亚秒脉冲；句级降级锚（`C` 值≈场首）已配 `enterAt`；同刻组锚的熄灭向前扫描并封顶（§3.6.1）——**预览截图即可验，不必等渲染**
 - [ ] 每个信息场景有结构化图形承载（流程/层级/对比/趋势/序列），非纯卡片阵列；图形上出现的每个数字都能在旁白里听到（§4.8）
 - [ ] 图表几何由同一份数据计算，文字数值与 `left/width`、柱高或坐标已逐项对撞；`scaleX` 只作入场动画（§4.8）

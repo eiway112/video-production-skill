@@ -110,6 +110,25 @@ def slug_leg_fixture(tdir: Path) -> dict:
     return {"enumeration_root": str(root), "fixture_allowlist": [], "grandfathered": []}
 
 
+def _repo_file_in_place(p: Path) -> bool:
+    """三件套的在位判定经真实打开，不走 `Path.exists()`。
+
+    存在理由：`exists()` 在 3.14 实测不发 audit 事件，故本函数的分支对象永远进不了
+    隔离副本的实际读集——副本缺件后本函数切到"半导出"红项，用例153 的自副本因此结构上
+    判不到绿（简报 §15.3 停点第二成因）。判据住 `mutation_matrix.py` 隔离副本段，本处不复述。
+    """
+    try:
+        with open(p, "rb"):
+            return True
+    except FileNotFoundError:
+        return False
+    except NotADirectoryError:
+        return False
+    except OSError:
+        # 在位但不可读（目录同名、权限）仍算在位——与 exists() 同判，不得把 face 翻过来
+        return True
+
+
 def export_repo_face(tc: RegressionTestCase) -> str:
     """返回 'dev'（本仓面）或 'published'（发布仓面）；半导出即判红并返回 'dev'。
 
@@ -124,7 +143,7 @@ def export_repo_face(tc: RegressionTestCase) -> str:
     trio = [script_dir / "publish_export_gate.py",
             script_dir.parent / "配置" / "config_dev" / "publish_redact_terms.json",
             script_dir.parent.parent / "AI视频制作工作流模板" / "发布仓导出清单_方案B.md"]
-    present = [p for p in trio if p.exists()]
+    present = [p for p in trio if _repo_file_in_place(p)]
     if 0 < len(present) < len(trio):
         tc.assert_true(False,
                        f"脱敏三件套仅部分在位（{[p.name for p in present]}）：半导出＝机制半生效，"
@@ -2164,10 +2183,12 @@ def test_visual_boundary_three_point_sampling() -> RegressionTestCase:
         saved_extract = vbc.extract_frame
         saved_measure = vbc.measure_content_bottom
         saved_cov = vbc.measure_content_coverage
+        saved_probe = vbc.probe_frame_height
         try:
             vbc.extract_frame = fake_extract
             vbc.measure_content_bottom = fake_measure
             vbc.measure_content_coverage = fake_coverage
+            vbc.probe_frame_height = lambda *a, **k: 1080
             scenes = [
                 {"id": 1, "start": 0.0, "end": 10.0},
                 {"id": 2, "start": 10.0, "end": 20.0},
@@ -2180,6 +2201,7 @@ def test_visual_boundary_three_point_sampling() -> RegressionTestCase:
             vbc.extract_frame = saved_extract
             vbc.measure_content_bottom = saved_measure
             vbc.measure_content_coverage = saved_cov
+            vbc.probe_frame_height = saved_probe
 
         tc.assert_equal(passed, False, "check fails when any sample point overflows")
         r1, r2, r3 = results
@@ -4800,8 +4822,10 @@ def test_gate_four_state_untested_not_pass() -> RegressionTestCase:
         saved_cov = vbc.measure_content_coverage
         saved_measure = vbc.measure_content_bottom
         saved_extract = vbc.extract_frame
+        saved_probe = vbc.probe_frame_height
         try:
             vbc.measure_content_coverage = cov_stub
+            vbc.probe_frame_height = lambda *a, **k: 1080
 
             # (b) 全部抽帧失败 → UNTESTED，passed=False（旧实现此处 passed=True）
             def extract_none(video_path, timestamp, output_path, ffmpeg_exe="ffmpeg"):
@@ -4852,6 +4876,7 @@ def test_gate_four_state_untested_not_pass() -> RegressionTestCase:
             vbc.extract_frame = saved_extract
             vbc.measure_content_bottom = saved_measure
             vbc.measure_content_coverage = saved_cov
+            vbc.probe_frame_height = saved_probe
 
         tc.mark_passed()
 
@@ -7111,6 +7136,7 @@ def test_final_media_qa_wired_into_postprocess() -> RegressionTestCase:
     )
 
     try:
+        import hashlib
         import re
         import subprocess
 
@@ -7119,6 +7145,7 @@ def test_final_media_qa_wired_into_postprocess() -> RegressionTestCase:
             sys.path.insert(0, str(script_dir))
         import media_qa_gate as mq
         import _gate_status as gs
+        import _script_env as _sea
         _pr = _safe_import_pipeline_runner()
         PipelineRunner, PipelineState = _pr.PipelineRunner, _pr.PipelineState
 
@@ -7207,6 +7234,13 @@ def test_final_media_qa_wired_into_postprocess() -> RegressionTestCase:
                     runner.tts_dir = temp_dir / "tts"
                     runner.render_raw = temp_dir / "render_raw.mp4"
                     runner.output_file = tmp / "case53.mp4"
+                    # 2026-12-07 A1：postprocess 的终检对象是**受管候选件**（enhance 以
+                    # --stage-candidate 封存），槽位要到完工报告资格成立后才被写入。夹具不
+                    # 造候选件时，`_qualified_media()` 按 fail-closed 判 absent——那正是修复
+                    # 后应有的行为（"无实物可终检"不得继续出 PASS），故夹具须跟着新形制走。
+                    candidate = _sea.delivery_candidate_path(temp_dir, "case53.mp4")
+                    candidate.parent.mkdir(parents=True, exist_ok=True)
+                    candidate.write_bytes(b"QA-CANDIDATE-BYTES")
                     runner.gate_mode = "render"
                     runner.video_type = ""
                     runner.quick_fix = quick_fix
@@ -7287,6 +7321,35 @@ def test_final_media_qa_wired_into_postprocess() -> RegressionTestCase:
                                 "failed", "FAIL leaves postprocess failed")
                 tc.assert_true("media_qa_untested_decision" not in state.data,
                                "acceptance trace is only for UNTESTED, never for FAIL")
+
+                # ── 4b. 媒体红项 = 候选件保留但**不可发布**（2026-12-07 A1）──
+                #   旧形制在这里把成片从成果目录搬进 temp/_failed_qa，用户补完资料只能手工
+                #   搬回并重跑媒体；新形制从一开始就不让它进成果目录，红项只留痕。真实媒体
+                #   失败仍阻断交付——由"发布被拒"这一支证明拦截力没有随搬家一起被取消。
+                cand_4b = _sea.delivery_candidate_path(temp_dir, "case53.mp4")
+                tc.assert_true(cand_4b.exists(),
+                               "4b1 FAIL 轮候选件仍在位（不搬走、不删除，可原地修复）")
+                tc.assert_true(not (tmp / "case53.mp4").exists(),
+                               "4b2 终检红项期间交付槽位不得被写入（无背书件不进成果目录）")
+                _cand_state = state.data.get("delivery_candidate") or {}
+                tc.assert_equal(_cand_state.get("publishable"), False,
+                                "4b3 红项留痕把候选件标为不可发布")
+                tc.assert_true(_cand_state.get("qa_identity", {}).get("sha256")
+                               == hashlib.sha256(cand_4b.read_bytes()).hexdigest(),
+                               "4b4 红项留痕绑定被测实物（换件即失配，旧结论不得套用）")
+                _ok_pub, _pub, _why = runner._publish_delivery_candidate()
+                tc.assert_true(not _ok_pub and "postprocess 未通过" in _why,
+                               f"4b5 媒体链未过即拒绝发布（先查门禁，再查候选留痕）：{_why}")
+                tc.assert_true(not (tmp / "case53.mp4").exists(),
+                               "4b6 被拒的发布不得留下槽位件")
+                # 4b7 把 postprocess 记成 passed（＝有人绕过步骤链直接调发布点）：
+                #     候选件自己的红项留痕仍须拦住它——"修文档"不得顺带把媒体缺陷放行。
+                state.data["steps"]["postprocess"] = {"status": "passed"}
+                _ok_pub2, _pub2, _why2 = runner._publish_delivery_candidate()
+                tc.assert_true(not _ok_pub2 and "不得以文档修复名义发布" in _why2,
+                               f"4b7 终检红项留痕独立拦住发布：{_why2}")
+                tc.assert_true(not (tmp / "case53.mp4").exists(),
+                               "4b8 第二道拒绝同样不留槽位件")
 
                 # ── 5. quick-fix：视觉项按声明记 not_applicable，mode 留痕 ──
                 runner, state = build("qf", quick_fix=True)
@@ -9034,7 +9097,10 @@ def test_delivery_notes_subtitle_source_section() -> RegressionTestCase:
                 "state 无终检事实时返回 None，不得凭空造节")
 
             # ── 4. 写入端行为 ──
-            fake = SimpleNamespace(output_file=video,
+            # `html_project` 自 2026-12-07 A1 起是 _sync_subtitle_source_section 的入参
+            # （错名归因收窄为"同修订族 / 正文引用项目名或片名"两类证据，无项目名即无从判
+            #  第二类）——夹具缺该属性即 AttributeError，桩形制须与真身签名同批演进。
+            fake = SimpleNamespace(output_file=video, html_project="案例成片",
                                    _subtitle_source_note_line=lambda: line)
             msg_absent = pr.PipelineRunner._sync_subtitle_source_section(fake)
             tc.assert_true("跳过" in msg_absent and not notes.exists(),
@@ -9052,7 +9118,7 @@ def test_delivery_notes_subtitle_source_section() -> RegressionTestCase:
             tc.assert_equal(notes.stat().st_mtime_ns, mtime_before,
                             "幂等分支不刷新已交付说明的 mtime")
             notes.write_text(md_old, encoding='utf-8')
-            fake_nofacts = SimpleNamespace(output_file=video,
+            fake_nofacts = SimpleNamespace(output_file=video, html_project="案例成片",
                                            _subtitle_source_note_line=lambda: None)
             msg_nofacts = pr.PipelineRunner._sync_subtitle_source_section(fake_nofacts)
             tc.assert_true("跳过" in msg_nofacts and line not in notes.read_text(encoding='utf-8'),
@@ -9072,7 +9138,7 @@ def test_delivery_notes_subtitle_source_section() -> RegressionTestCase:
                             "4b0 本版说明名仍由成片基名派生")
             tc.assert_true(base_notes.exists(), "4b0b 夹具须让基础名说明在位（否则测不到该分支）")
             base_bytes = base_notes.read_bytes()
-            fake_rev = SimpleNamespace(output_file=video_rev,
+            fake_rev = SimpleNamespace(output_file=video_rev, html_project="案例成片",
                                        _subtitle_source_note_line=lambda: line)
             msg_base = pr.PipelineRunner._sync_subtitle_source_section(fake_rev)
             tc.assert_true("基础名" in msg_base and "未写入任何文件" in msg_base,
@@ -13835,6 +13901,18 @@ def test_preview_temp_lands_inside_project_not_drive_root() -> RegressionTestCas
     return tc
 
 
+def _stub_cvp_probe(html_src, work):
+    """content_vacuum 用例共用的探针桩（返回**真 Path**）。
+
+    `write_text` 返回字符数（int），旧写法 `write_text(...) or work / "probe.html"` 在
+    写入非空时恒取到那个 int——probe 即非 Path，`probe.as_uri()` 于是不存在。桩掉
+    probe_scene 的用例看不见它，一旦驱动真实 `shoot()` 立刻显形（2026-12-04 I 段实测）。
+    """
+    probe = work / "probe.html"
+    probe.write_text("x", encoding="utf-8")
+    return probe, []
+
+
 def test_content_vacuum_last_scene_enters_measurement() -> RegressionTestCase:
     """用例85：content_vacuum 预判的末场不得被整场丢弃，短场与无从推导须逐场点名
 
@@ -13857,6 +13935,15 @@ def test_content_vacuum_last_scene_enters_measurement() -> RegressionTestCase:
       （否则本修复无对象，属空跑）
     H 接线（功能面，非源码锚定）：驱动真实 `main()`（桩掉 Chrome 与逐场取数），
       自动推导路径的 untested 真进入裁定并点名；data-duration 在位时印"实测 5/5"
+    I 探针视口（2026-12-04 声学数据篇复盘 P2）：画布尺寸取组合自身声明，三腿
+      （`data-width/data-height` → body CSS → 回落）逐条验归因；`shoot`/`probe_rows`/
+      `_dump_dom` 三处活体一律按实测尺寸开窗（`size` 必填无默认、源码不得留字面量）；
+      端到端驱动真实 `main()` 复验**建出的 Chrome 命令**与读数行归因；JS 侧
+      `readCompositionSize` 与 Python 侧对同一批夹具逐值对撞（双源漂移即点名）；
+      存量 74 份含 T 块项目普查尺寸非正、属性声明与 `--cw/--ch` 分叉
+      A/B 实证（零渲染，s12 修正前那份，同场同时刻）：1920×1080 → ratio 0.484 判 OK（漏判），
+      1080×1920 → ratio 0.047 判 VACUUM（与渲染后终检同向）。判据取**建出来的命令**与
+      **归因文案**，不取"函数里有没有那个字"——文本锚在参数改名/换序时即恒真。
 
     变异（逐枚归因）：
     M1 末场窗口退回按起点算（dur=0）→ A1/A2/A4/D1/G3/G4/H1/H2 红；
@@ -13864,7 +13951,18 @@ def test_content_vacuum_last_scene_enters_measurement() -> RegressionTestCase:
     M3 门槛翻成 `dur < 0`（零宽窗口漏进取短场豁免那条腿）→ C1/C2/C3/E5 红；
     M4 短场景不入 not_applicable（静默丢弃）→ D2/D3/E4 红 + G1 全仓普查多份点名；
     M5 实测面为空时返回 0（无违规短路成 PASS）→ F5/F6 红；
-    M6 main() 不消费 untested/not_applicable（退回只取 triples）→ H1/H2 红。
+    M6 main() 不消费 untested/not_applicable（退回只取 triples）→ H1/H2 红；
+    M7 摘掉 Python 侧 body CSS 腿 → I2/I2b/I9c 红（body 夹具声明值取**竖屏** 1080×1920：
+       初版写 1920×1080 时本枚只落 I2b，数值腿与横屏回落相同分不出来，属夹具层值巧合，
+       实测后改竖屏；I9c 另由 JS↔Python 分叉单独抓一次）；
+    M8 回落腿不再点名（source 换成"横屏基线"）→ I3b/I4/I7b 红；
+    M9 `cvp.shoot` 退回写死横屏字面量 → I6 红（I6b/I6c 不红：归因行与退出码不走这条腿）；
+    M10 `presence_check.probe_rows` 退回写死字面量 → I5b 红；
+    M11 `scene_overflow_probe._dump_dom` 退回写死字面量 → I5b 红；
+    M12 `cvp.shoot` 给 `size` 加默认 → I5 红（有默认即把错配写成缺省形制）；
+    M13 捕获对象换成 `CalledProcessError`（挂死不再归入 UNTESTED 出口）→ I8/I8b 红；
+    M14 JS 侧回落基线改成竖屏（Python 仍横屏）→ I9c 红（双源漂移，两侧对同一份无声明件
+        给出不同视口）。
     """
     tc = RegressionTestCase(
         "content_vacuum_last_scene_enters_measurement",
@@ -14026,7 +14124,8 @@ def test_content_vacuum_last_scene_enters_measurement() -> RegressionTestCase:
             tc.assert_equal(face, "published", "G3-发布仓面：分支确由脱敏三件套缺席切过来（非恒真）")
 
         # ── H 接线：main() 真的消费三向分态（功能断言，桩掉 Chrome 与逐场取数） ──
-        saved = (cvp.find_chrome, cvp.make_probe, cvp.probe_scene, cvp.BASE_DIR)
+        saved = (cvp.find_chrome, cvp.make_probe, cvp.probe_scene, cvp.BASE_DIR,
+                 cvp.read_driver_status, cvp.capture_jobs)
         out = io.StringIO()
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -14034,9 +14133,10 @@ def test_content_vacuum_last_scene_enters_measurement() -> RegressionTestCase:
                 work_root = tmp / "vacuum_work"
                 work_root.mkdir()
                 cvp.find_chrome = lambda: Path("chrome-stub")
-                cvp.make_probe = lambda html_src, work: ((work / "probe.html").write_text(
-                    "x", encoding="utf-8") or work / "probe.html", [])
-                cvp.probe_scene = lambda chrome, probe, sid, s, d, work, verbose: {
+                cvp.make_probe = _stub_cvp_probe
+                cvp.read_driver_status = lambda *a, **k: cvp.DRIVER_OK
+                cvp.capture_jobs = lambda *a, **k: {"browser_launches": 1, "samples": len(a[2]), "session_mode": "stub"}
+                cvp.probe_scene = lambda chrome, probe, sid, s, d, work, verbose, size, pre_captured=None: {
                     "sid": sid, "status": gs.PASS, "early": 0.4, "late": 0.5, "ratio": 0.8}
                 cvp.BASE_DIR = work_root
                 html_dir = tmp / "proj"
@@ -14061,7 +14161,255 @@ def test_content_vacuum_last_scene_enters_measurement() -> RegressionTestCase:
                 finally:
                     sys.argv = argv_saved
         finally:
-            (cvp.find_chrome, cvp.make_probe, cvp.probe_scene, cvp.BASE_DIR) = saved
+            (cvp.find_chrome, cvp.make_probe, cvp.probe_scene, cvp.BASE_DIR,
+             cvp.read_driver_status, cvp.capture_jobs) = saved
+
+        # ── I 画布视口（2026-12-04 声学数据篇复盘 P2）───────────────────
+        # 缺陷形制：探针固定 1920×1080，竖屏件（92 份存量里 20 份声明 1080×1920）被压进
+        # 横屏视口去量"纵向铺展度"。同场同时刻 A/B（零渲染，s12 修正前那份）：
+        #   1920×1080 → early 0.2649 / late 0.5473 / ratio 0.484 → OK（漏判）
+        #   1080×1920 → early 0.0167 / late 0.3564 / ratio 0.047 → VACUUM（与渲染后终检同向）
+        # 判据取**建出来的命令**与**归因文案**，不取"函数里有没有那个字"——文本锚在参数
+        # 改名/换序时即恒真（用例89 M11 同判）。
+        import subprocess as _sp_i
+        import types as _types_i
+        import inspect as _inspect_i
+        import presence_check as _pc_i
+        import scene_overflow_probe as _sop_i
+
+        def _vp_html(attrs='data-width="1080" data-height="1920"'):
+            return (f'<div id="root" {attrs} data-duration="40">'
+                    '<script>var T = { s1: 0.0, s2: 20.0 };</script></div></body>')
+
+        # 声明值取**竖屏**：初版用 1920×1080，与横屏回落同数，摘掉 body 腿后 I2 数值仍绿
+        # （M7 实测只落 I2b），属夹具层面的值巧合——判据必须在**取值**上也能分清新旧。
+        _BODY_FIX = ('<body>z</body><style>body { width: 1080px; height: 1920px; }'
+                     '</style>')
+        _NONE_FIX = '<div id="root"></div></body>'
+
+        wi, hi, leg_i = cvp.composition_size(_vp_html())
+        tc.assert_equal((wi, hi), (1080, 1920), "I1 属性腿取到竖屏画布（不再按横屏基线）")
+        tc.assert_equal(leg_i, "data-width/data-height", "I1b 命中哪条腿必须带回归因")
+        wb, hb, leg_b = cvp.composition_size(_BODY_FIX)
+        tc.assert_equal((wb, hb), (1080, 1920), f"I2 属性腿缺席时走 body CSS 腿：{(wb, hb)}")
+        tc.assert_true(leg_b.startswith("body"), f"I2b body 腿归因点名：{leg_b}")
+        wh, hh, leg_h = cvp.composition_size('<div data-width="1080"></div></body>')
+        tc.assert_equal((wh, hh), cvp.FALLBACK_COMPOSITION_SIZE,
+                        f"I3 只声明一半不得凭空补另一半（补即把猜测当实测）：{(wh, hh)}")
+        tc.assert_true(leg_h.startswith("半声明") and not cvp.viewport_confirmed(leg_h),
+                       f"I3b 半声明须落回落并按半声明点名（不得混称未声明）：{leg_h}")
+        for _bad_lbl, _bad_html in (
+                ("I3c 零宽", '<div data-width="0" data-height="1920"></div></body>'),
+                ("I3d 非数字", '<div data-width="abc" data-height="1920"></div></body>'),
+                ("I3e 负数", '<div data-width="-1080" data-height="1920"></div></body>')):
+            _bw, _bh, _bl = cvp.composition_size(_bad_html)
+            tc.assert_equal((_bw, _bh), cvp.FALLBACK_COMPOSITION_SIZE,
+                            f"{_bad_lbl} 非法声明须落回落（不得当有效尺寸）")
+            tc.assert_true(_bl.startswith("非法") and not cvp.viewport_confirmed(_bl),
+                           f"{_bad_lbl} 须归入非法且非已确认：{_bl}")
+        wn, hn, leg_n = cvp.composition_size(_NONE_FIX)
+        _note_n = cvp.format_viewport_note(wn, hn, leg_n)
+        tc.assert_true(leg_n.startswith("未声明") and "未声明" in _note_n and "不可信" in _note_n,
+                       "I4 静默回落正是本缺陷存活三个月的形态——回落必须写进读数行")
+
+        # I5 三处活体取数腿：无字面量 + size 必填（无默认）
+        for _fn_i, _sig_i in (("shoot", _inspect_i.signature(cvp.shoot).parameters),):
+            tc.assert_true("size" in _sig_i
+                           and _sig_i["size"].default is _inspect_i.Parameter.empty,
+                           f"I5 {_fn_i} 的 size 必填——给默认即把错配写成缺省形制")
+        for _mod_i, _fn_i in ((_pc_i, "probe_rows"), (_sop_i, "_dump_dom")):
+            _fsrc_i = (Path(__file__).resolve().parent / f"{_mod_i.__name__}.py"
+                       ).read_text(encoding="utf-8")
+            _head_i = _fsrc_i[_fsrc_i.index(f"def {_fn_i}("):]
+            _head_i = _head_i.split("\n\ndef ")[0]
+            tc.assert_true("--window-size=1920,1080" not in _head_i
+                           and "--window-size=1080,1920" not in _head_i,
+                           f"I5b {_mod_i.__name__}.{_fn_i} 仍带视口字面量（孪生未收口）")
+            _sig2 = _inspect_i.signature(getattr(_mod_i, _fn_i)).parameters
+            tc.assert_true("size" in _sig2
+                           and _sig2["size"].default is _inspect_i.Parameter.empty,
+                           f"I5c {_mod_i.__name__}.{_fn_i} 须显式收 size 且无默认")
+
+        # I6/I7/I8 端到端：驱动真实 main()，只桩 Chrome 子进程与覆盖率取数
+        class _FakeProc:
+            TimeoutExpired = _sp_i.TimeoutExpired
+            CalledProcessError = _sp_i.CalledProcessError
+
+            def __init__(self, mode="ok"):
+                self.cmds, self.mode = [], mode
+
+            def run(self, cmd, **kw):
+                self.cmds.append(list(cmd))
+                if self.mode == "hang":
+                    raise _sp_i.TimeoutExpired(cmd, 180)
+                shot = [a for a in cmd if a.startswith("--screenshot=")]
+                if shot:
+                    Path(shot[0].split("=", 1)[1]).write_bytes(b"")
+                return _types_i.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        saved_i = (cvp.find_chrome, cvp.make_probe, cvp.subprocess,
+                   cvp.vbc.measure_content_coverage, cvp.BASE_DIR,
+                   cvp.read_driver_status, cvp.capture_jobs, cvp.shutil.which)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                (tmp / "vacuum_work").mkdir()
+                cvp.BASE_DIR = tmp / "vacuum_work"
+
+                def _san_i(s):
+                    return _re.sub(r"run_tmp[0-9A-Za-z_]+", "run_tmp<RAND>",
+                                   s.replace(str(tmp), "<TMP>").replace(tmp.name, "<TMP>"))
+
+                cvp.find_chrome = lambda: Path("chrome-stub")
+                cvp.make_probe = _stub_cvp_probe
+                cvp.read_driver_status = lambda *a, **k: cvp.DRIVER_OK
+                # 本段走无 node 的旧逐帧回退腿：壳命令按画布开窗的既有判据 I6/I7/I8
+                # 仍由真实 shoot() 建命令取证（会话腿另有 A4 用例覆盖）。
+                cvp.shutil.which = lambda *a, **k: None
+                cvp.vbc.measure_content_coverage = lambda *a, **k: 0.4
+                html_p = tmp / "portrait.html"
+                html_p.write_text(_vp_html(), encoding="utf-8")
+                html_n = tmp / "undeclared.html"
+                html_n.write_text(_vp_html(attrs=""), encoding="utf-8")
+                argv_saved = sys.argv
+                try:
+                    cvp.subprocess = _FakeProc()
+                    sys.argv = ["content_vacuum_precheck.py", str(html_p), "--quiet"]
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cvp.main()
+                    cmd0 = " ".join(cvp.subprocess.cmds[0]) if cvp.subprocess.cmds else ""
+                    _s0 = _san_i(cmd0)
+                    tc.assert_true("--window-size=1080,1920" in cmd0,
+                                   f"I6 建出的 Chrome 命令须按画布开窗（实读 {_s0[:220]}）")
+                    tc.assert_true("探针视口 1080x1920（来源：data-width/data-height）"
+                                   in buf.getvalue(),
+                                   f"I6b 读数行带视口归因：\n{_san_i(buf.getvalue())[:400]}")
+                    tc.assert_equal(rc, 0, f"I6c 修视口不得引入新阻断（正例仍 0）：rc={rc}")
+
+                    cvp.subprocess = _FakeProc()
+                    sys.argv = ["content_vacuum_precheck.py", str(html_n), "--quiet"]
+                    buf2 = io.StringIO()
+                    with contextlib.redirect_stdout(buf2):
+                        rc2 = cvp.main()
+                    cmd1 = (" ".join(cvp.subprocess.cmds[0])
+                            if cvp.subprocess.cmds else "")
+                    _s1 = _san_i(cmd1)
+                    tc.assert_true("--window-size=1920,1080" in cmd1,
+                                   f"I7 无声明仍按基线开窗（回落腿本身要跑得通）：{_s1[:220]}")
+                    tc.assert_true("未声明" in buf2.getvalue()
+                                   and "不可信" in buf2.getvalue(),
+                                   f"I7b 无声明须写进结论行，不得静默：\n{_san_i(buf2.getvalue())[:400]}")
+                    tc.assert_equal(rc2, 2, f"I7c 无声明须落 UNTESTED(2)，不得按回落画布读成 PASS：rc={rc2}")
+                    tc.assert_true("UNTESTED" in buf2.getvalue(),
+                                   f"I7d 未确认须点名 UNTESTED：\n{_san_i(buf2.getvalue())[:400]}")
+
+                    cvp.subprocess = _FakeProc(mode="hang")
+                    sys.argv = ["content_vacuum_precheck.py", str(html_p), "--quiet"]
+                    buf3 = io.StringIO()
+                    esc3 = ""
+                    try:
+                        with contextlib.redirect_stdout(buf3), contextlib.redirect_stderr(buf3):
+                            rc3 = cvp.main()
+                    except Exception as exc3:
+                        # 异常逃出 main ＝ 挂死没被归入 UNTESTED 出口。本块自己必须能失败，
+                        # 故此处接住并转成读数（不接则整用例崩溃，变异以崩溃充数）。
+                        rc3, esc3 = None, f"{type(exc3).__name__}: {exc3}"
+                    tc.assert_equal(rc3, 2,
+                                    f"I8 Chrome 挂死须落 UNTESTED(2)，不得以 traceback + "
+                                    f"退出码 1 收场（1＝\"有场景判为空窗\"）：rc={rc3} "
+                                    f"逃出异常={_san_i(esc3)[:120]}")
+                    tc.assert_true("超时" in buf3.getvalue() + esc3,
+                                   f"I8b 超时须点名归因：\n{_san_i(buf3.getvalue())[:300]} "
+                                   f"{_san_i(esc3)[:200]}")
+                finally:
+                    sys.argv = argv_saved
+        finally:
+            (cvp.find_chrome, cvp.make_probe, cvp.subprocess,
+             cvp.vbc.measure_content_coverage, cvp.BASE_DIR,
+             cvp.read_driver_status, cvp.capture_jobs, cvp.shutil.which) = saved_i
+
+        # I9 与 JS 侧同序：两侧对同一批夹具必须给同一尺寸（分叉即两套真相）
+        node_i = shutil.which("node")
+        tc.assert_true(node_i is not None, "I9a Node 在位（视口读取器双侧对撞前提）")
+        if node_i is not None:
+            fixtures_i = {
+                "attrs_portrait": _vp_html(),
+                "attrs_landscape": _vp_html('data-width="1920" data-height="1080"'),
+                "body": _BODY_FIX,
+                "none": _NONE_FIX,
+                "half_width": '<div data-width="1080"></div></body>',
+                "zero_width": '<div data-width="0" data-height="1920"></div></body>',
+                "nonnumeric": '<div data-width="abc" data-height="1920"></div></body>',
+                "negative": '<div data-width="-1080" data-height="1920"></div></body>',
+            }
+            with tempfile.TemporaryDirectory() as td2:
+                d2 = Path(td2)
+                (d2 / "vp.js").write_text(
+                    'const Module = require("module");\n'
+                    'const originalLoad = Module._load;\n'
+                    'Module._load = function (request) {\n'
+                    '    if (request === "puppeteer-core") return {};\n'
+                    '    return originalLoad.apply(this, arguments);\n'
+                    '};\n'
+                    'const {readCompositionSize} = require(process.argv[2]);\n'
+                    'process.argv.slice(3).forEach((p) => {\n'
+                    '  const s = readCompositionSize(p);\n'
+                    '  console.log(JSON.stringify({width: s.width, height: s.height, '
+                    'source: s.source, valid: s.valid}));\n'
+                    '});\n', encoding="utf-8")
+                paths_i = []
+                for k, v in fixtures_i.items():
+                    p = d2 / f"{k}.html"
+                    p.write_text(v, encoding="utf-8")
+                    paths_i.append(p)
+                r_i = _sp_i.run(
+                    [node_i, str(d2 / "vp.js"),
+                     str(Path(__file__).resolve().parent / "preview_capture.js")]
+                    + [str(p) for p in paths_i],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=120)
+                lines_i = [x.strip() for x in (r_i.stdout or "").strip().splitlines()
+                           if x.strip()]
+                tc.assert_equal(len(lines_i), len(fixtures_i),
+                                f"I9b JS 侧回吐逐夹具读数：{lines_i} / {(r_i.stderr or '')[-200:]}")
+                for key_i, line_i in zip(fixtures_i, lines_i):
+                    try:
+                        js_i = json.loads(line_i)
+                    except ValueError:
+                        js_i = {}
+                    py_i = cvp.composition_size(fixtures_i[key_i])
+                    tc.assert_equal((js_i.get("width"), js_i.get("height")),
+                                    (py_i[0], py_i[1]),
+                                    f"I9c {key_i} 夹具两侧尺寸分叉（JS {line_i} vs Python "
+                                    f"{py_i[0]}x{py_i[1]}）——次序或正则形制改了一边")
+                    tc.assert_equal(js_i.get("source"), py_i[2],
+                                    f"I9d {key_i} 归因分叉（JS {js_i.get('source')!r} vs "
+                                    f"Python {py_i[2]!r}）")
+                    tc.assert_equal(js_i.get("valid"), cvp.viewport_confirmed(py_i[2]),
+                                    f"I9e {key_i} 有效性分叉（JS {js_i.get('valid')!r} vs "
+                                    f"Python confirmed={cvp.viewport_confirmed(py_i[2])}）")
+
+        # I10 存量普查：含 T 块的 index.html 逐份取正数尺寸；--cw/--ch 在位即与属性声明对撞
+        base_i = Path(__file__).resolve().parents[2] / "程序文件" / "源码" / "hyperframes"
+        checked_i = 0
+        if base_i.exists():
+            for html in sorted(base_i.glob("*/index.html")):
+                text = html.read_text(encoding="utf-8", errors="replace")
+                if "var T" not in text:
+                    continue
+                ww, hh2, _ = cvp.composition_size(text)
+                checked_i += 1
+                tc.assert_true(ww > 0 and hh2 > 0,
+                               f"I10 {html.parent.name} 画布尺寸非正：{ww}x{hh2}")
+                m_cw = _re.search(r"--cw\s*:\s*(\d+)px", text)
+                m_ch = _re.search(r"--ch\s*:\s*(\d+)px", text)
+                if m_cw and m_ch:
+                    tc.assert_equal((int(m_cw.group(1)), int(m_ch.group(1))), (ww, hh2),
+                                    f"I10b {html.parent.name} 属性声明 {ww}x{hh2} 与 "
+                                    f"--cw/--ch 分叉（项目自身两套真相，须作者裁定而非工具猜）")
+        if export_repo_face(tc) == "dev":
+            tc.assert_true(checked_i >= 20, f"I10c 普查覆盖到存量项目（实查 {checked_i} 份）")
 
         tc.mark_passed()
     except Exception as e:
@@ -14162,10 +14510,10 @@ def test_content_vacuum_summary_states_real_criterion() -> RegressionTestCase:
             # 过程产物/临时产物 的受管临时区，收尾当轮即清）。
             with tempfile.TemporaryDirectory() as _work:
                 try:
-                    cvp.shoot = lambda chrome, probe, t, out: out.write_bytes(b"")
+                    cvp.shoot = lambda chrome, probe, t, out, size: out.write_bytes(b"")
                     vbc.measure_content_coverage = lambda *a, **k: next(readings)
                     res = cvp.probe_scene(object(), Path("probe.html"), "sX", 0.0, 20.0,
-                                          Path(_work), False)
+                                          Path(_work), False, (1080, 1920))
                     return res, sorted(p.name for p in Path(_work).glob("sX_*.png"))
                 finally:
                     cvp.shoot, vbc.measure_content_coverage = saved
@@ -14199,23 +14547,27 @@ def test_content_vacuum_summary_states_real_criterion() -> RegressionTestCase:
                        "本用例的 D1/D2 因此构成该变异体的双拦截面")
 
         # ── E 接线：真实 main() 的 PASS 行携带插值阈值 ──
-        saved = (cvp.find_chrome, cvp.make_probe, cvp.probe_scene, cvp.BASE_DIR)
+        saved = (cvp.find_chrome, cvp.make_probe, cvp.probe_scene, cvp.BASE_DIR,
+                 cvp.read_driver_status, cvp.capture_jobs)
         try:
             with tempfile.TemporaryDirectory() as td:
                 tmp = Path(td)
                 cvp.find_chrome = lambda: Path("chrome-stub")
-                cvp.make_probe = lambda html_src, work: ((work / "probe.html").write_text(
-                    "x", encoding="utf-8") or work / "probe.html", [])
-                cvp.probe_scene = lambda chrome, probe, sid, s, d, work, verbose: {
+                cvp.make_probe = _stub_cvp_probe
+                cvp.read_driver_status = lambda *a, **k: cvp.DRIVER_OK
+                cvp.capture_jobs = lambda *a, **k: {"browser_launches": 1, "samples": len(a[2]), "session_mode": "stub"}
+                cvp.probe_scene = lambda chrome, probe, sid, s, d, work, verbose, size, pre_captured=None: {
                     "sid": sid, "status": gs.PASS, "early": 0.4, "late": 0.5, "ratio": 0.8}
                 cvp.BASE_DIR = tmp / "work"
                 (cvp.BASE_DIR).mkdir()
                 html_dir = tmp / "proj"
                 html_dir.mkdir()
                 h = html_dir / "index.html"
-                h.write_text('<div data-scene-id="s1"></div>'
-                             '<script>var T = { s1: 3.0, s2: 20.0 };</script>'
-                             '<div data-duration="40"></div>', encoding="utf-8")
+                h.write_text('<div id="root" data-width="1080" data-height="1920" '
+                             'data-duration="40"></div>'
+                             '<div data-scene-id="s1"></div>'
+                             '<script>var T = { s1: 3.0, s2: 20.0 };</script>',
+                             encoding="utf-8")
                 argv_saved = sys.argv
                 buf = io.StringIO()
                 try:
@@ -14231,7 +14583,8 @@ def test_content_vacuum_summary_states_real_criterion() -> RegressionTestCase:
                                f"E2 汇总行带出两个阈值（未接线/手抄即缺）：\n{printed}")
                 tc.assert_true("均不低于" not in printed, f"E3 旧措辞不在输出面：\n{printed}")
         finally:
-            (cvp.find_chrome, cvp.make_probe, cvp.probe_scene, cvp.BASE_DIR) = saved
+            (cvp.find_chrome, cvp.make_probe, cvp.probe_scene, cvp.BASE_DIR,
+             cvp.read_driver_status, cvp.capture_jobs) = saved
 
         tc.mark_passed()
     except Exception as e:
@@ -14400,6 +14753,10 @@ def test_text_fit_gate_adjudicates_measured_line_boxes() -> RegressionTestCase:
             tc.assert_true(all(v > 0 for v in rules.values()), "A2 三键皆正数")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+
+            def _san_a(s):
+                return (s or "").replace(str(tmp), "<TMP>").replace(tmp.name, "<TMP>")
+
             broken = []
 
             def _read(path, tag):
@@ -14408,23 +14765,28 @@ def test_text_fit_gate_adjudicates_measured_line_boxes() -> RegressionTestCase:
                 return r, why
 
             r, why = _read(tmp / "nope.json", "A3")
-            tc.assert_true(r is None and "缺失" in (why or ""), f"A3 缺文件点名：{why}")
+            tc.assert_true(r is None and "缺失" in (why or ""),
+                           f"A3 缺文件点名：{_san_a(why)}")
             bad_json = tmp / "bad.json"
             bad_json.write_text("{ not json", encoding="utf-8")
             r, why = _read(bad_json, "A4")
-            tc.assert_true(r is None and "不可解析" in (why or ""), f"A4 不可解析点名：{why}")
+            tc.assert_true(r is None and "不可解析" in (why or ""),
+                           f"A4 不可解析点名：{_san_a(why)}")
             r, why = _read(_rules_file(tmp, {"other": 1}), "A5")
-            tc.assert_true(r is None and "text_fit" in (why or ""), f"A5 缺节点名：{why}")
+            tc.assert_true(r is None and "text_fit" in (why or ""),
+                           f"A5 缺节点名：{_san_a(why)}")
             r, why = _read(_rules_file(
                 tmp, {"text_fit": {"min_chars_per_line": 6, "min_chars": 6}}), "A6")
-            tc.assert_true(r is None and "min_lines" in (why or ""), f"A6 缺键点名：{why}")
+            tc.assert_true(r is None and "min_lines" in (why or ""),
+                           f"A6 缺键点名：{_san_a(why)}")
             r, why = _read(_rules_file(
                 tmp, {"text_fit": {"min_chars_per_line": 0, "min_lines": 2, "min_chars": 6}}), "A7")
             tc.assert_true(r is None and "min_chars_per_line" in (why or ""),
-                           f"A7 值非正数点名且不使用该值：{why}")
+                           f"A7 值非正数点名且不使用该值：{_san_a(why)}")
             r, why = _read(_rules_file(
                 tmp, {"text_fit": {"min_chars_per_line": "六", "min_lines": 2, "min_chars": 6}}), "A8")
-            tc.assert_true(r is None and "不可解析" in (why or ""), f"A8 值不可解析点名：{why}")
+            tc.assert_true(r is None and "不可解析" in (why or ""),
+                           f"A8 值不可解析点名：{_san_a(why)}")
             # A9 反 fail-open：**六种**断链形态逐一都不得返回"某个数字"
             # （只查最后一枚的话，中途回退默认值的变异体会从其余五枚的读数里漏网）
             opened = [t for t, rr, _w in broken if rr is not None]
@@ -14566,6 +14928,9 @@ def test_text_fit_gate_adjudicates_measured_line_boxes() -> RegressionTestCase:
                 if bar_rules_payload is not None:
                     argv.append(f"--bar-overflow-rules="
                                 f"{_rules_file(tmp, bar_rules_payload, 'bar_rules.json')}")
+                argv.append("--cue-reveal-rules=" + str(_rules_file(tmp, {
+                    "cue_reveal_sync": {"pre_seconds": 0.15, "post_seconds": 0.35,
+                                        "visible_opacity_min": 0.05}}, 'cue_rules.json')))
                 cmds = []
 
                 def fake_run(cmd, *a, **k):
@@ -14611,14 +14976,30 @@ def test_text_fit_gate_adjudicates_measured_line_boxes() -> RegressionTestCase:
                 rp = (tmp / "过程产物" / "临时产物" / "case87_preview"
                       / ip.TEXT_FIT_RECORD_NAME)
                 record = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else None
+                if isinstance(record, dict) and "at" in record:
+                    record = dict(record)
+                    record["at"] = "<TS>"
                 # stderr 一并返回：main() 的 Phase 2 外层有 try/except 会
                 # `traceback.print_exc()`，只收 stdout 的用例看不见"崩了但被吞掉"，
                 # 于是"退出码对"能掩盖"裁定根本没跑"（A04 同族的取数断链形态）
-                return rc, buf.getvalue() + ebuf.getvalue(), cmds, record
+                out_msg = _re.sub(r"run_\d+_[A-Za-z0-9_]+", "run_<RAND>",
+                                  (buf.getvalue() + ebuf.getvalue()).replace(
+                                      str(tmp), "<TMP>").replace(tmp.name, "<TMP>")
+                                  .replace(str(Path(__file__).resolve().parents[2]), "<ROOT>"))
+                cmds_msg = [[_re.sub(r"run_\d+_[A-Za-z0-9_]+", "run_<RAND>",
+                                     x.replace(str(tmp), "<TMP>").replace(tmp.name, "<TMP>")
+                                     .replace(str(Path(__file__).resolve().parents[2]), "<ROOT>"))
+                             for x in c] for c in cmds]
+                return rc, out_msg, cmds_msg, record
 
         saved_argv = list(sys.argv)
+        _SIZE_OK_87 = {"width": 1080, "height": 1920,
+                       "source": "data-width/data-height", "valid": True}
         SCENES = {"scenes": [{"sceneId": 1, "frame": "start", "time": 3.0,
-                              "file": "scene_1_start.png"}]}
+                              "file": "scene_1_start.png"}],
+                  "composition_size": _SIZE_OK_87,
+                  "timeline_driver": {"status": "ok", "via": "tl"},
+                  "missing_assets": []}
 
         def _line(cmds):
             """最后一次子进程的命令行；一次都没跑即返回空串，让对应断言自己转红而不是截断用例。"""
@@ -14727,6 +15108,9 @@ def test_text_fit_gate_adjudicates_measured_line_boxes() -> RegressionTestCase:
         # 点名要帧，故"点了名没出图"必须在三处出声：未下传、越界、与 --density-only 同用。
         _CF = {"scenes": [{"sceneId": 1, "frame": "start", "time": 3.0,
                            "file": "scene_1_start.png"}],
+               "composition_size": _SIZE_OK_87,
+               "timeline_driver": {"status": "ok", "via": "tl"},
+               "missing_assets": [],
                "custom_frames": [{"time": 12.0, "file": "frame_t12.png",
                                   "width": 1080, "height": 1920}],
                "text_fit": FIT_OK, "bar_overflow": BAR_OK}
@@ -14786,7 +15170,7 @@ def test_text_fit_gate_adjudicates_measured_line_boxes() -> RegressionTestCase:
         tc.assert_true("if (rects.length < minLines) continue" in js
                        and "if (text.length < minChars) continue" in js,
                        "E5 门槛由入参承载（JS 侧不写死）")
-        fit_body = js[js.index("async function measureTextFit"):js.index("async function main")]
+        fit_body = js[js.index("async function measureTextFit"):js.index("async function measureBarOverflow")]
         tc.assert_true("verdict" not in fit_body,
                        "E6 JS 只取数不裁定（裁定单点住 Python，否则一条判据两处写）")
         tc.assert_true("--fit-min-cpl" in js and "return null" in js,
@@ -14832,6 +15216,10 @@ def test_text_fit_gate_adjudicates_measured_line_boxes() -> RegressionTestCase:
         # ── F 生效路径：预览指纹登记面（登记且真生效） ──
         with tempfile.TemporaryDirectory() as td3:
             tmp = Path(td3)
+
+            def _san_f(s):
+                return str(s).replace(str(tmp), "<TMP>").replace(tmp.name, "<TMP>")
+
             scripts = tmp / "脚本"
             scripts.mkdir()
             for name in ("instant_preview.py", "preview_capture.js"):
@@ -14865,15 +15253,15 @@ def test_text_fit_gate_adjudicates_measured_line_boxes() -> RegressionTestCase:
                 runner.html_project = "case87"
                 inputs = runner._step_inputs("preview")
                 tc.assert_true(str(inputs.get("capture_script", "")).endswith(
-                    "preview_capture.js"), f"F1 预览指纹登记取数真身：{inputs}")
+                    "preview_capture.js"), f"F1 预览指纹登记取数真身：{_san_f(inputs)}")
                 tc.assert_true(str(inputs.get("video_quality_rules", "")).endswith(
-                    "video_quality_rules.json"), f"F1b 预览指纹登记阈值表：{inputs}")
+                    "video_quality_rules.json"), f"F1b 预览指纹登记阈值表：{_san_f(inputs)}")
                 fp1 = pr.compute_inputs_fingerprint(inputs)
                 for k in ("capture_script", "video_quality_rules"):
                     tc.assert_true(Path(inputs.get(k) or "__missing__").exists(),
                                    f"F1c 登记的夹具路径必须真的在位（不存在时哈希退化成 "
                                    f"notfound 常量＝该项零贡献，F2/F3 会变成空跑）："
-                                   f"{inputs.get(k)}")
+                                   f"{_san_f(inputs.get(k))}")
                 (scripts / "preview_capture.js").write_text("y", encoding="utf-8")
                 fp2 = pr.compute_inputs_fingerprint(runner._step_inputs("preview"))
                 tc.assert_true(fp1 != fp2,
@@ -14887,7 +15275,8 @@ def test_text_fit_gate_adjudicates_measured_line_boxes() -> RegressionTestCase:
         tc.assert_true((script_dir / "preview_capture.js").exists(),
                        "F4 真实登记的取数面路径在盘上存在（缺失路径退化成常量＝该项零贡献）")
         tc.assert_true(str(registered).startswith(str(scripts)),
-                       f"F5 上述指纹确由受控夹具算出（未污染真实脚本）：{registered}")
+                       f"F5 上述指纹确由受控夹具算出（未污染真实脚本）："
+                       f"{str(registered).replace(str(tmp), '<TMP>').replace(tmp.name, '<TMP>')}")
 
         # ── G 同源锁定：CSS 设计侧常量 == config 判据侧阈值 ──
         _face = export_repo_face(tc)
@@ -14950,6 +15339,10 @@ def test_word_level_cue_time_source_and_resolver() -> RegressionTestCase:
     M12 歧义取末次 → C16
     M13 定界块改成算术叠加（追加而非替换）→ E2
     M14 CLI 把 UNTESTED 退成 0 → F5
+    M28 `lookup_scene` 退回两形（第三形被删）→ F9（记录 `sN` × 查询纯数字那组落空，
+        红在"记录缺失"式误归因而非静默回退）
+    M29 CLI 绕过 `lookup_scene` 改回裸 `rec.get(str())` → F9（同一断言的另一半：
+        证 CLI 确实消费本体；两处分开才不会被无声互换）
     """
     tc = RegressionTestCase(
         "word_level_cue_time_source_and_resolver",
@@ -14957,6 +15350,7 @@ def test_word_level_cue_time_source_and_resolver() -> RegressionTestCase:
     )
     try:
         import contextlib
+        import inspect
         import io
         import wave as _wave
         import enhance_video_audio as eva
@@ -15218,6 +15612,32 @@ def test_word_level_cue_time_source_and_resolver() -> RegressionTestCase:
         tc.assert_equal(orphan[0]['scene_id'], None, "D6 无场景 div 归属的声明显式报 None")
         tc.assert_true('无从归属' in cr.format_declaration_error(orphan[0]),
                        "D7 无归属的文案点名（静默丢＝作者写了却不亮）")
+        quoted = cr.scan_cue_declarations(
+            "<div data-scene-id='s1'><b data-cue-at='验收'>x</b></div>")
+        tc.assert_equal([(d['scene_id'], d['cue']) for d in quoted], [('s1', '验收')],
+                        "D8 单引号属性与浏览器 DOM 同口径，不得漏扫")
+        commented = cr.scan_cue_declarations(
+            '<!-- <b data-cue-at="验收"> --><div data-scene-id="s1"></div>')
+        tc.assert_equal(commented, [], "D9 HTML 注释不是 DOM 声明，不得计入静态计数")
+        templated = cr.scan_cue_declarations(
+            '<div data-scene-id="s1"><template><span data-cue-at="验收"></span></template></div>')
+        tc.assert_equal(templated, [], "D10 template 内容不在 document 查询集合里，不得计入静态计数")
+        noscripted = cr.scan_cue_declarations(
+            '<div data-scene-id="s1"><noscript><span data-cue-at="验收"></span></noscript></div>')
+        tc.assert_equal(noscripted, [], "D10b noscript 内容不在活动 DOM 查询集合里，不得计入静态计数")
+        rawtext_decl = cr.scan_cue_declarations(
+            '<div data-scene-id="s1"><xmp><span data-cue-at="验收"></span></xmp></div>')
+        tc.assert_equal(rawtext_decl, [], "D10c xmp 内的 script/元素标签是文本，不得计入静态计数")
+        noscript_early_decl = cr.scan_cue_declarations(
+            '<div data-scene-id="s1"><noscript><!-- </noscript> -->'
+            '<span data-cue-at="验收"></span></div>')
+        tc.assert_equal([(d['scene_id'], d['cue']) for d in noscript_early_decl],
+                        [('s1', '验收')],
+                        "D10d 启用脚本时 noscript 在首个闭合标签结束，后续声明必须计入")
+        template_selfclose = cr.scan_cue_declarations(
+            '<div data-scene-id="s1"><template/><span data-cue-at="验收"></span></div>')
+        tc.assert_equal(template_selfclose, [],
+                        "D10e HTML 的 template 自闭合斜杠不得提前结束惰性内容")
 
         # ═════════════════════════════════════════════════════════════════
         # E. 定界块整块再生成（双应用不可能的结构证据）
@@ -15232,6 +15652,8 @@ def test_word_level_cue_time_source_and_resolver() -> RegressionTestCase:
                        "E3 值为**场内相对秒**（绝对秒会随边界平移二次叠加）")
         tc.assert_equal(cr.format_cue_map([]).count('var C = {'), 1,
                         "E4 空声明仍出结构完整的块（消费方读 C[key] 不至炸在语法层）")
+        tc.assert_true('window.__cueRevealMap = C;' in block1,
+                       "E4b CUE-MAP 同时暴露中性别名，module 绑定也能被 preview 读取")
 
         # ═════════════════════════════════════════════════════════════════
         # F. CLI 退出码随裁定（外部契约）
@@ -15268,6 +15690,31 @@ def test_word_level_cue_time_source_and_resolver() -> RegressionTestCase:
             tc.assert_true('NOT_APPLICABLE' in txt and '状态=PASS' not in txt,
                            "F8 不适用不得印成 PASS（四态纪律）")
 
+            # F9-F10b：`--scene` 三形归一（2026-12-04 复盘 P1-a）。此前只查
+            # `normalize` 与 `str(原值)` 两形，实测 75 个项目里 13 个的 manifest
+            # 以 `sN` 为键 ⇒ 传 `--scene 12` 报"manifest 里没有 scene 12"，作者读到的是
+            # 记录缺失，实际是查表形制不匹配（归因指向错误对象＝取数面失效）。
+            def _q(rec_key, query):
+                mf.write_text(json.dumps({"scenes": [dict(base, scene_id=rec_key)]},
+                                         ensure_ascii=False), encoding='utf-8')
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = cr.main(["--manifest", str(mf), "--scene", str(query),
+                                    "--cue", "收"])
+                return code, buf.getvalue()
+
+            for rec_key, query in (("1", "1"), ("1", "s1"), ("1", "S1"),
+                                   ("s1", "1"), ("s1", "s1"), ("s1", "S1")):
+                code, txt = _q(rec_key, query)
+                tc.assert_equal(code, 0,
+                                f"F9 manifest 键 {rec_key} × 查询 {query} 须取到同一条记录：{txt[-90:]}")
+            code, txt = _q("1", "99")
+            tc.assert_equal(code, 2, "F10 三形归一后仍查不到才报记录缺失，不得洗成通过")
+            tc.assert_true("manifest 里没有 scene 99" in txt,
+                           f"F10b 未命中点名查询值而非归一化结果：{txt[:120]}")
+            tc.assert_true("def _lookup(" not in inspect.getsource(cr.resolve_and_apply),
+                           "F11 查表唯一持有者是 lookup_scene，resolve_and_apply 不再自带一份")
+
         tc.mark_passed()
     except Exception as e:
         import traceback
@@ -15302,8 +15749,8 @@ def test_word_level_cue_write_face_and_contracts() -> RegressionTestCase:
     D 真身两分支：零调整分支与调整分支都落块（缺陷③），幂等、哈希刷新认账、
       无声明逐字节不变、解析 FAIL 时拒绝写出且 HTML 字节不变
     E 命名归一唯一持有者：HTML 的 `s3` 与 manifest/narration 的 `3` 两侧同一函数
-    F 登记面：timeline 与 preflight 两步都登记 `cue_resolve.py` 与 `_timeline_manifest.json`，
-      且改其字节真的使指纹变化（只登记不生效＝A06 同族）
+    F 登记面：timeline 与 preflight／preview 三步都登记 `cue_resolve.py`，timeline 另登记
+      `_timeline_manifest.json`，且改其字节真的使指纹变化（只登记不生效＝A06 同族）
 
     变异（逐枚跑到对位断言原文）：
     M1 apply_cue_block 退回 `elif status != FAIL`（FAIL 静默摘掉）→ B5/B7/D4
@@ -15317,6 +15764,12 @@ def test_word_level_cue_write_face_and_contracts() -> RegressionTestCase:
     M9 normalize_scene_id 各处自写 lstrip → E1/E2
     M10 登记面去掉 cue_resolver → F1/F2/F3
     M11 check_cue_declarations 不在 main 的调用序列里 → C9
+    M96 `apply_cue_block` 重新把档位 meta 写回渲染 HTML → G2b/G4a/G4a2/G7b/G7c/G7e
+        （R4：诊断注记不得写回渲染面，档位只由同源解析报告承载）
+    M97 `_comment_safe` 改成恒等 → G5（旧块注记兼容路径里可出现 `"…" :`，预检抽出假键）
+    M98 普查把缺档位注读成 char → G6/G6b（未物化被洗成实测）
+    M99 preview 步登记面删掉 `_timeline_manifest.json` → F17/F18（A06 同族：改了取数
+        基准而该步缓存照常命中）
     """
     tc = RegressionTestCase(
         "word_level_cue_write_face_and_contracts",
@@ -15330,6 +15783,8 @@ def test_word_level_cue_write_face_and_contracts() -> RegressionTestCase:
         import shutil
         import tempfile
         import wave as _wave
+        from types import SimpleNamespace
+        from unittest.mock import patch
         import cue_resolve as cr
         import _script_env
         import adjust_timeline as at   # 模块级重设 sys.stdout，必须在任何捕获之前
@@ -15487,6 +15942,495 @@ def test_word_level_cue_write_face_and_contracts() -> RegressionTestCase:
         tc.assert_equal(o10.count('"s1:3层"'), 1,
                         "B17b C 里该键只出现一次（重复键在 JS 对象里后值静默覆盖前值＝第二个构件无从核对）")
 
+        dup = out1.replace('</script>', 'var C = {};\n</script>', 1)
+        o11, ch11, p11 = cr.resolve_and_apply(dup, SCENES)
+        tc.assert_true(p11 and any("再次初始化" in p for p in p11) and not ch11 and o11 == dup,
+                       f"B18 CUE-MAP 后顶层再次初始化 C → 拒绝写出并原文返回：{p11}")
+        local_shadow = out1.replace(
+            '</script>', 'function local(){ var C = {}; }\n</script>', 1)
+        o12, ch12, p12 = cr.resolve_and_apply(local_shadow, SCENES)
+        tc.assert_equal(p12, [], f"B19 函数内局部同名变量不误报为覆盖：{p12}")
+        tc.assert_true(ch12, "B19b 合法局部影子变量仍正常写块")
+
+        alias = out1.replace('</script>', 'window.C = C;\n</script>', 1)
+        oa, cha, pa = cr.resolve_and_apply(alias, SCENES)
+        tc.assert_equal(pa, [], f"B20 window.C=C 只是全局别名，不得误报覆盖：{pa}")
+        tc.assert_true(cha, "B20b 合法别名仍正常写块")
+        later = out1 + '<script>var C = {};</script>'
+        ol, chl, pl = cr.resolve_and_apply(later, SCENES)
+        tc.assert_true(pl and any("再次初始化" in p for p in pl) and not chl and ol == later,
+                       f"B21 后续 script 的顶层 var C={{}} 同样清空全局映射：{pl}")
+        conditional = out1.replace('</script>', 'if (ok) { var C = {}; }\n</script>', 1)
+        oc, chc, pc_ = cr.resolve_and_apply(conditional, SCENES)
+        tc.assert_true(pc_ and not chc, f"B22 顶层条件块里的 var C={{}} 仍是全局覆盖：{pc_}")
+        harmless = out1.replace('</script>', '/C = {}/; const f=()=>{var C={}; return C;};\n</script>', 1)
+        oh, chh, ph = cr.resolve_and_apply(harmless, SCENES)
+        tc.assert_equal(ph, [], f"B23 正则字面量与函数局部同名变量不得误报：{ph}")
+        interpolated = out1.replace('</script>', '`${C={}}`;\n</script>', 1)
+        oi, chi, pi = cr.resolve_and_apply(interpolated, SCENES)
+        tc.assert_true(pi and not chi, f"B24 模板插值里的真实覆盖不得漏报：{pi}")
+        window_assign = out1.replace('</script>', 'window.C={};\n</script>', 1)
+        ow, chw, pw = cr.resolve_and_apply(window_assign, SCENES)
+        tc.assert_true(pw and not chw, f"B25 window.C={{}} 是真实覆盖：{pw}")
+        bypass_cases = {
+            "B26 C=C&&{}": "C = C && {};",
+            "B27 C&&={}": "C &&= {};",
+            "B28 C=C.foo": "C = C.foo;",
+            "B29 globalThis.C": "globalThis.C = {};",
+            "B30 解构赋值": "({C} = {C:{}});",
+            "B31 函数内全局赋值": "function reset(){ C = {}; } reset();",
+            "B32 IIFE 全局赋值": "(() => { C = {}; })();",
+            "B34 逗号表达式": "C = (C, foo);",
+            "B35 改名解构赋值": "({x: C} = {x:{}});",
+            "B36 改名解构声明": "var {x: C} = {x:{}};",
+            "B37 默认参数引用不是绑定": "function reset(x = C) { C = {}; } reset();",
+            "B38 参数对象属性名不是绑定": "function f({C:x}) { C = {}; } f({C:{}});",
+            "B39 函数参数遮蔽全局别名": "function f(C) { window.C = C; } f({});",
+            "B45 顶层函数声明": "function C() {} C = {};",
+            "B46 for-let 单语句体": "for (let C of [{}]) window.C = C;",
+            "B47 for-of 全局目标": "for (C of [{}]) {}",
+            "B54 顶层 generator 声明": "function* C() {}",
+            "B55 顶层类声明": "class C {}",
+            "B58 更新表达式": "C++; window.C--;",
+            "B59 this/self/模板成员": "this.C = {}; self.C = {}; window[`C`] = {};",
+            "B60 for var of": "for (var C of [{}]) {}",
+            "B61 for var in": "for (var C in {a:1}) {}",
+            "B72 Object.assign": "Object.assign(window, {C:{}});",
+            "B73 defineProperty": "Object.defineProperty(window, 'C', {value:{}});",
+            "B74 Reflect.set": "Reflect.set(window, 'C', {});",
+            "B75 defineProperties": "Object.defineProperties(globalThis, {C:{value:{}}});",
+            "B76 Reflect.defineProperty": "Reflect.defineProperty(self, 'C', {value:{}});",
+            "B81 展开字面量": "Object.assign(window, {...{C:{}}});",
+            "B82 window.Object": "window.Object.assign(window, {C:{}});",
+            "B83 window.Reflect": "window.Reflect.set(window, 'C', {});",
+            "B85 switch 非严格函数": "switch (x) { case 1: function C(){} }",
+            "B86 块级非严格函数": "if (x) { function C(){} }",
+            "B67 块内 async 非严格函数": "{ async function C(){} C = {}; }",
+            "B89 复合自赋值": "C += C;",
+            "B90 字符串常量键": "const k='C'; window[k]={};",
+            "B93 模板常量键": "const k=`C`; window[k]={};",
+            "B63 对象字面量除法": "x = {} / (C = {}) / y;",
+            "B69 for 后换行全局赋值": "for (let C of []) if (x) foo()\nC = {};",
+        }
+        for label, stmt in bypass_cases.items():
+            candidate = out1.replace('</script>', stmt + '\n</script>', 1)
+            oo, ch_o, pp = cr.resolve_and_apply(candidate, SCENES)
+            tc.assert_true(pp and not ch_o, f"{label} 不得绕过覆盖扫描：{pp}")
+        invalid_js = out1.replace('</script>', 'function {\n</script>', 1)
+        oi2, chi2, pi2 = cr.resolve_and_apply(invalid_js, SCENES)
+        tc.assert_true(pi2 and not chi2, f"B57 后续脚本不可解析时 fail-closed，不得假定安全：{pi2}")
+        malformed = SimpleNamespace(returncode=0, stdout='{"hits":[{"script":99,"line":1}]}', stderr="")
+        with patch.object(cr.subprocess, "run", return_value=malformed):
+            malformed_problems = cr.find_cue_map_overwrites(out1)
+        tc.assert_true(malformed_problems and "坐标越界" in malformed_problems[0],
+                       "B57b 扫描器输出坐标越界时 fail-closed，不得崩溃或假定安全")
+        attr_script = out1 + '<script title="a> C = {}">var C = {};</script>'
+        oa2, cha2, pa2 = cr.resolve_and_apply(attr_script, SCENES)
+        tc.assert_true(pa2 and not cha2, f"B62 script 属性中的大于号不得截断脚本提取：{pa2}")
+        inert_cases = {
+            "B95 HTML 注释脚本": '<!-- <script>var C = {};</script> -->',
+            "B96 template 脚本": '<template><script>var C = {};</script></template>',
+            "B97 noscript 脚本": '<noscript><script>var C = {};</script></noscript>',
+        }
+        for label, inert_html in inert_cases.items():
+            candidate = out1 + inert_html
+            oi3, chi3, pi3 = cr.resolve_and_apply(candidate, SCENES)
+            tc.assert_equal(pi3, [], f"{label} 不执行，不得误报为运行期覆盖：{pi3}")
+            tc.assert_true(chi3, f"{label} 合法惰性内容仍正常写块")
+        active_after_inert = (out1 + '<!-- <script>var C = {};</script> -->'
+                              + '<script>var C = {};</script>')
+        oa3, cha3, pa3 = cr.resolve_and_apply(active_after_inert, SCENES)
+        tc.assert_true(pa3 and not cha3,
+                       f"B98 惰性内容之后的真实活动脚本仍须命中覆盖：{pa3}")
+        self_closing = out1 + '<script/>var C = {};</script>'
+        os1, chs1, ps1 = cr.resolve_and_apply(self_closing, SCENES)
+        tc.assert_true(ps1 and not chs1,
+                       f"B99 HTML 的 script 自闭合斜杠不得让活动脚本逃过扫描：{ps1}")
+        non_executable = {
+            "B100 text/template": 'text/template',
+            "B100b application/json": 'application/json',
+        }
+        for label, script_type in non_executable.items():
+            candidate = out1 + f'<script type="{script_type}">var C = {{}};</script>'
+            on1, chn1, pn1 = cr.resolve_and_apply(candidate, SCENES)
+            tc.assert_equal(pn1, [], f"{label} 不执行，不得误报为运行期覆盖：{pn1}")
+            tc.assert_true(chn1, f"{label} 合法数据块仍正常写块")
+        noscript_early = (out1 + '<noscript><!-- </noscript> -->'
+                          + '<script>var C = {};</script>')
+        one, chne, pne = cr.resolve_and_apply(noscript_early, SCENES)
+        tc.assert_true(pne and not chne,
+                       f"B101 启用脚本时 noscript 必须在首个闭合标签结束，后续活动脚本仍须扫描：{pne}")
+        entity_text = out1 + '&lt;script&gt;var C = {};&lt;/script&gt;'
+        oet, chet, pet = cr.resolve_and_apply(entity_text, SCENES)
+        tc.assert_equal(pet, [], f"B102 实体编码的 script 文本不会变成活动标签：{pet}")
+        tc.assert_true(chet, "B102b 实体编码文本合法时仍正常写块")
+        js_type_param = (out1 + '<script type="text/javascript; charset=utf-8">'
+                         + 'var C = {};</script>')
+        ojp, chjp, pjp = cr.resolve_and_apply(js_type_param, SCENES)
+        tc.assert_true(pjp and not chjp,
+                       f"B103 带 MIME 参数的活动 JavaScript 仍须扫描：{pjp}")
+        external_src = out1 + '<script src="app.js">var C = {};</script>'
+        oes, ches, pes = cr.resolve_and_apply(external_src, SCENES)
+        tc.assert_true(len(pes) == 1 and "外部脚本" in pes[0] and "再次初始化" not in pes[0],
+                       f"B104 外部脚本回退文本不执行，但未扫描依赖必须 fail-closed：{pes}")
+        tc.assert_true(not ches, "B104b 外部脚本依赖未扫描时不得写块")
+        rawtext_inert = {
+            "B105 textarea": "textarea",
+            "B105b xmp": "xmp",
+        }
+        for label, tag_name in rawtext_inert.items():
+            candidate = out1 + f'<{tag_name}><script>var C = {{}};</script></{tag_name}>'
+            ort, chrt, prt = cr.resolve_and_apply(candidate, SCENES)
+            tc.assert_equal(prt, [], f"{label} 内的 script 标签是文本，不得误报：{prt}")
+            tc.assert_true(chrt, f"{label} 合法文本内容仍正常写块")
+        decoy_json = ('<script type="application/json">{"snippet":"timeline()"}</script>'
+                      '<script>const tl = HyperFrames.timeline("#root");</script>')
+        odj, chdj, pdj = cr.resolve_and_apply(_html().replace(
+            '<script>const tl = HyperFrames.timeline("#root");'
+            'tl.to("#scene1", {opacity: 1});</script>', decoy_json), SCENES)
+        tc.assert_equal(pdj, [], f"B106 JSON 数据块不得成为 CUE-MAP 插入点：{pdj}")
+        active_script_pos = odj.index('<script>', odj.index('application/json'))
+        timeline_code_pos = odj.index('const tl = HyperFrames.timeline')
+        block_pos = odj.find(cr._BLOCK_START)
+        tc.assert_true(block_pos >= 0 and active_script_pos < block_pos < timeline_code_pos,
+                       "B106b CUE-MAP 必须落在真实活动 timeline script 体内、timeline 构造之前")
+        json_only = _html(with_script=False) + '<script type="application/json">{"snippet":"timeline()"}</script>'
+        ojo, chjo, pjo = cr.resolve_and_apply(json_only, SCENES)
+        tc.assert_true(pjo and not chjo and "找不到构造 GSAP timeline" in pjo[0],
+                       f"B107 只有 JSON 数据块时必须拒绝写块，不得猜插入点：{pjo}")
+        legacy_mime = out1 + '<script type="text/x-javascript">var C = {};</script>'
+        olm, chlm, plm = cr.resolve_and_apply(legacy_mime, SCENES)
+        tc.assert_true(plm and not chlm,
+                       f"B108 Chrome 仍执行的 text/x-javascript 必须进入覆盖扫描：{plm}")
+        module_export = out1 + '<script type="module">export const x=1;</script>'
+        ome, chme, pme = cr.resolve_and_apply(module_export, SCENES)
+        tc.assert_equal(pme, [], f"B109 合法 module 导出不得被 script 解析器拒绝：{pme}")
+        tc.assert_true(chme, "B109b 合法 module 仍正常写块")
+        module_local = out1 + '<script type="module">var C={}; export {C};</script>'
+        oml, chml, pml = cr.resolve_and_apply(module_local, SCENES)
+        tc.assert_equal(pml, [], f"B110 module 顶层 C 是模块局部绑定，不得误报全局覆盖：{pml}")
+        tc.assert_true(chml, "B110b 合法 module 局部绑定仍正常写块")
+        module_global = out1 + '<script type="module">window.C={}; export const x=1;</script>'
+        omg, chmg, pmg = cr.resolve_and_apply(module_global, SCENES)
+        tc.assert_true(pmg and not chmg,
+                       f"B111 module 内 window.C 仍是真实全局覆盖，必须命中：{pmg}")
+        module_this = out1 + '<script type="module">this.C={}; export const x=1;</script>'
+        omt, chmt, pmt = cr.resolve_and_apply(module_this, SCENES)
+        tc.assert_equal(pmt, [], f"B112 module 顶层 this 不是全局对象，不得误报 window.C 覆盖：{pmt}")
+        tc.assert_true(chmt, "B112b module this 形态合法时仍正常写块")
+        same_module_var = ('<script type="module">/* CUE-MAP-START */ var C={"s1:x":1};'
+                           '/* CUE-MAP-END */ var C={}; export {C};</script>')
+        same_module_hits = cr.find_cue_map_overwrites(same_module_var)
+        tc.assert_true(len(same_module_hits) == 1 and "再次初始化" in same_module_hits[0],
+                       "B113 CUE-MAP 所在 module 内再次声明 C 仍会清空本模块映射")
+        same_module_assign = ('<script type="module">/* CUE-MAP-START */ var C={"s1:x":1};'
+                              '/* CUE-MAP-END */ C={}; export {C};</script>')
+        same_module_assign_hits = cr.find_cue_map_overwrites(same_module_assign)
+        tc.assert_true(len(same_module_assign_hits) == 1
+                       and "再次初始化" in same_module_assign_hits[0],
+                       "B113b CUE-MAP 所在 module 内再次赋值 C 仍会清空本模块映射")
+        other_module_var = ('<script type="module">/* CUE-MAP-START */ var C={"s1:x":1};'
+                            '/* CUE-MAP-END */</script>'
+                            '<script type="module">var C={}; export {C};</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(other_module_var), [],
+                        "B113c 其他 module 的局部 C 与 CUE-MAP 所在模块无关，不得误报")
+        unicode_before_cue = ('<script>/*' + '😀' * 30 + '*/'
+                              '/* CUE-MAP-START */var C={};/* CUE-MAP-END */foo();</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(unicode_before_cue), [],
+                        "B113d Python 码点切分点须换算为 Acorn UTF-16 偏移，不得误报 CUE-MAP 自身")
+        unicode_before_overwrite = ('<script>/*' + '😀' * 30 + '*/'
+                                    '/* CUE-MAP-START */var C={};/* CUE-MAP-END */C={};</script>')
+        unicode_overwrite_hits = cr.find_cue_map_overwrites(unicode_before_overwrite)
+        tc.assert_true(len(unicode_overwrite_hits) == 1 and "再次初始化" in unicode_overwrite_hits[0],
+                       "B113d2 非 BMP 前缀后的真实 C 覆盖仍须命中，不得因偏移换算漏报")
+        module_function_local = ('<script type="module">/* CUE-MAP-START */var C={};'
+                                 '/* CUE-MAP-END */function f(){var C={};}</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(module_function_local), [],
+                        "B113e CUE-MAP 所在 module 的函数局部 C 不得被当成模块绑定覆盖")
+        local_window = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                        'const window={C:{}};window.C={};foo();</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(local_window), [],
+                        "B113f 顶层局部 window 绑定不得被当成全局对象覆盖")
+        global_var_window = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                             'var window;window.C={};foo();</script>')
+        global_var_window_hits = cr.find_cue_map_overwrites(global_var_window)
+        tc.assert_true(len(global_var_window_hits) == 1 and "再次初始化" in global_var_window_hits[0],
+                       "B113g classic 顶层 var window 仍是全局对象属性，后续 window.C 必须命中")
+        module_local_global_write = ('<script type="module">/* CUE-MAP-START */var C={};'
+                                     '/* CUE-MAP-END */window.C={};export {C};</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(module_local_global_write), [],
+                        "B114 module 局部 CUE-MAP 不被 window.C 全局属性写入清空")
+        module_then_classic_assign = ('<script type="module">/* CUE-MAP-START */var C={};'
+                                      '/* CUE-MAP-END */export {C};</script>'
+                                      '<script>C={};</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(module_then_classic_assign), [],
+                        "B115 module 局部 CUE-MAP 不被后续 classic 直接 C 赋值清空")
+        module_then_classic_var = ('<script type="module">/* CUE-MAP-START */var C={};'
+                                   '/* CUE-MAP-END */export {C};</script>'
+                                   '<script>var C={};</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(module_then_classic_var), [],
+                        "B116 module 局部 CUE-MAP 不被后续 classic var C 清空")
+        prior_const_window = ('<script>const window={C:{}};</script>'
+                              '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                              '<script>window.C={};</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(prior_const_window), [],
+                        "B117 前置 classic 全局词法 window 影子须被后续脚本继承")
+        prior_function_window = ('<script>function window(){}</script>'
+                                 '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                                 '<script>window.C={};</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(prior_function_window), [],
+                        "B118 前置 classic function window 重绑定须被后续脚本继承")
+        prior_let_global_this = ('<script>let globalThis={C:{}};</script>'
+                                 '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                                 '<script>globalThis.C={};</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(prior_let_global_this), [],
+                        "B119 前置 classic 全局词法 globalThis 影子须被后续脚本继承")
+        prior_var_window = ('<script>var window;</script>'
+                            '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                            '<script>window.C={};</script>')
+        prior_var_window_hits = cr.find_cue_map_overwrites(prior_var_window)
+        tc.assert_true(len(prior_var_window_hits) == 1 and "再次初始化" in prior_var_window_hits[0],
+                       "B120 前置 classic var window 仍是全局对象属性，后续 window.C 必须命中")
+        same_script_var_window = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                                  'var window={C:{}};window.C={};foo();</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(same_script_var_window), [],
+                        "B121 同脚本 var window 重绑定后 window.C 不得再当全局覆盖")
+        same_script_assign_window = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                                     'window={C:{}};window.C={};foo();</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(same_script_assign_window), [],
+                        "B122 同脚本 window 赋值重绑定后 window.C 不得再当全局覆盖")
+        prior_const_key = ('<script>const key="C";</script>'
+                           '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                           '<script>window[key]={};</script>')
+        prior_const_key_hits = cr.find_cue_map_overwrites(prior_const_key)
+        tc.assert_true(len(prior_const_key_hits) == 1 and "再次初始化" in prior_const_key_hits[0],
+                       "B123 前置 classic const 字符串值须继承，window[key] 真实覆盖必须命中")
+        global_this_alias_this = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                                  'globalThis=this;globalThis.C={};foo();</script>')
+        global_this_alias_this_hits = cr.find_cue_map_overwrites(global_this_alias_this)
+        tc.assert_true(len(global_this_alias_this_hits) == 1
+                       and "再次初始化" in global_this_alias_this_hits[0],
+                       "B124 classic this 是全局对象别名，globalThis=this 后覆盖必须命中")
+        global_this_alias_object = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                                    'globalThis=Object;globalThis.C={};foo();</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(global_this_alias_object), [],
+                        "B125 Object 构造函数不是全局对象别名，globalThis=Object 后不得误报")
+        global_this_restored = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                                'globalThis=Object;globalThis=this;globalThis.C={};foo();</script>')
+        global_this_restored_hits = cr.find_cue_map_overwrites(global_this_restored)
+        tc.assert_true(len(global_this_restored_hits) == 1
+                       and "再次初始化" in global_this_restored_hits[0],
+                       "B126 全局对象被重绑定后可用 this 恢复，后续覆盖必须命中")
+        global_this_stays_shadowed = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                                      'globalThis=Object;globalThis=globalThis;globalThis.C={};foo();</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(global_this_stays_shadowed), [],
+                        "B127 影子 globalThis 自赋值不会恢复真实全局对象")
+        window_update = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                         'window++;window.C={};foo();</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(window_update), [],
+                        "B128 window 更新赋值后不再是全局对象，不得误报 window.C")
+        lexical_window_restored = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                                   'let window=Object;window=this;window.C={};foo();</script>')
+        lexical_window_restored_hits = cr.find_cue_map_overwrites(lexical_window_restored)
+        tc.assert_true(len(lexical_window_restored_hits) == 1
+                       and "再次初始化" in lexical_window_restored_hits[0],
+                       "B129 词法 window 被 this 恢复为全局对象后，后续覆盖必须命中")
+        logical_or_restored = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                               'globalThis=null;globalThis||=this;globalThis.C={};foo();</script>')
+        logical_or_restored_hits = cr.find_cue_map_overwrites(logical_or_restored)
+        tc.assert_true(len(logical_or_restored_hits) == 1
+                       and "再次初始化" in logical_or_restored_hits[0],
+                       "B130 globalThis 假值上的 ||=this 恢复全局对象，后续覆盖必须命中")
+        logical_or_truthy = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                             'globalThis=Object;globalThis||=this;globalThis.C={};foo();</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(logical_or_truthy), [],
+                        "B131 globalThis 真值上的 ||=this 不赋值，不得误报全局覆盖")
+        logical_and_falsy = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                             'globalThis=null;globalThis&&=this;globalThis.C={};foo();</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(logical_and_falsy), [],
+                        "B132 globalThis 假值上的 &&=this 不赋值，不得误报全局覆盖")
+        logical_nullish_restored = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                                    'globalThis=null;globalThis??=this;globalThis.C={};foo();</script>')
+        logical_nullish_hits = cr.find_cue_map_overwrites(logical_nullish_restored)
+        tc.assert_true(len(logical_nullish_hits) == 1
+                       and "再次初始化" in logical_nullish_hits[0],
+                       "B133 globalThis 空值上的 ??=this 恢复全局对象，后续覆盖必须命中")
+        module_unresolved_c = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                               '<script type="module">C={};</script>')
+        module_unresolved_hits = cr.find_cue_map_overwrites(module_unresolved_c)
+        tc.assert_true(len(module_unresolved_hits) == 1 and "再次初始化" in module_unresolved_hits[0],
+                       "B134 module 未声明局部 C 时赋值解析到 classic 全局 C，必须命中")
+        module_import_shadow = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                                '<script type="module">import window from "./x.js";window.C={};</script>')
+        module_import_problems = cr.find_cue_map_overwrites(module_import_shadow)
+        tc.assert_true(len(module_import_problems) == 1 and "外部 import" in module_import_problems[0]
+                       and "再次初始化" not in module_import_problems[0],
+                       "B135 module import window 是局部绑定，不得误报 window.C 覆盖；依赖本身 fail-closed")
+        global_alias = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */'
+                        'const w=window;w.C={};foo();</script>')
+        global_alias_hits = cr.find_cue_map_overwrites(global_alias)
+        tc.assert_true(len(global_alias_hits) == 1 and "再次初始化" in global_alias_hits[0],
+                       "B136 任意标识符别名全局对象后 w.C 覆盖必须命中")
+        cue_logical_or = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */C||={};</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(cue_logical_or), [],
+                        "B137 非空 CUE-MAP 上 C||={} 不执行 RHS，不得误报")
+        cue_logical_nullish = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */C??={};</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(cue_logical_nullish), [],
+                        "B138 非空 CUE-MAP 上 C??={} 不执行 RHS，不得误报")
+        cue_logical_and = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */C&&={};</script>')
+        cue_logical_and_hits = cr.find_cue_map_overwrites(cue_logical_and)
+        tc.assert_true(len(cue_logical_and_hits) == 1 and "再次初始化" in cue_logical_and_hits[0],
+                       "B139 非空 CUE-MAP 上 C&&={} 会执行 RHS，必须命中")
+        external_after = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                          '<script src="reset.js"></script>')
+        external_after_problems = cr.find_cue_map_overwrites(external_after)
+        tc.assert_true(len(external_after_problems) == 1 and "外部脚本" in external_after_problems[0],
+                       "B140 CUE-MAP 后外部脚本未扫描必须 fail-closed")
+        external_before = ('<script src="before.js"></script>'
+                           '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(external_before), [],
+                        "B141 CUE-MAP 前已执行完的外部脚本不构成后续覆盖")
+        external_async_before = ('<script async src="before.js"></script>'
+                                 '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        tc.assert_true(cr.find_cue_map_overwrites(external_async_before)
+                       and "外部脚本" in cr.find_cue_map_overwrites(external_async_before)[0],
+                       "B146 CUE-MAP 前 async 外部脚本可能晚于 map 执行，必须 fail-closed")
+        external_module_before = ('<script type="module" src="before.js"></script>'
+                                  '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        tc.assert_true(cr.find_cue_map_overwrites(external_module_before)
+                       and "外部脚本" in cr.find_cue_map_overwrites(external_module_before)[0],
+                       "B147 CUE-MAP 前 module 外部脚本延迟执行，必须 fail-closed")
+        module_import_after = ('<script type="module">/* CUE-MAP-START */var C={};'
+                               '/* CUE-MAP-END */import "./reset.js";</script>')
+        module_import_after_problems = cr.find_cue_map_overwrites(module_import_after)
+        tc.assert_true(len(module_import_after_problems) == 1
+                       and "外部 import" in module_import_after_problems[0],
+                       "B142 module import 依赖未扫描必须 fail-closed")
+        missing_end = '<script>/* CUE-MAP-START */var C={};</script>'
+        tc.assert_true(cr.find_cue_map_overwrites(missing_end)
+                       and "尾定界缺失" in cr.find_cue_map_overwrites(missing_end)[0],
+                       "B143 CUE-MAP 缺尾定界不得返回空列表")
+        bad_declaration = ('<script>/* CUE-MAP-START */let C=makeMap();'
+                           '/* CUE-MAP-END */var C={};</script>')
+        tc.assert_true(cr.find_cue_map_overwrites(bad_declaration)
+                       and "变量声明无法解析" in cr.find_cue_map_overwrites(bad_declaration)[0],
+                       "B144 CUE-MAP 声明不可解析不得返回空列表")
+        marker_outside = '<!-- /* CUE-MAP-START */var C={};/* CUE-MAP-END */ -->'
+        tc.assert_true(cr.find_cue_map_overwrites(marker_outside)
+                       and "不在任何活动 script" in cr.find_cue_map_overwrites(marker_outside)[0],
+                       "B145 CUE-MAP 标记不在活动 script 内不得返回空列表")
+        prior_inline_module = ('<script type="module">window.C = {};</script>'
+                               '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        prior_module_hits = cr.find_cue_map_overwrites(prior_inline_module)
+        tc.assert_true(len(prior_module_hits) == 1 and "再次初始化" in prior_module_hits[0],
+                       "B148 前置 inline module 延后于 classic CUE-MAP 执行，全局写入必须命中")
+        prior_dynamic_import = ('<script>import("./reset.js");</script>'
+                                '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        prior_dynamic_problems = cr.find_cue_map_overwrites(prior_dynamic_import)
+        tc.assert_true(len(prior_dynamic_problems) == 1
+                       and "dynamic import" in prior_dynamic_problems[0],
+                       "B149 前置 classic 动态导入可晚于 map 执行，未扫描必须 fail-closed")
+        prior_module_dynamic = ('<script type="module">import("./reset.js");</script>'
+                                '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        prior_module_dynamic_problems = cr.find_cue_map_overwrites(prior_module_dynamic)
+        tc.assert_true(len(prior_module_dynamic_problems) == 1
+                       and "dynamic import" in prior_module_dynamic_problems[0],
+                       "B150 前置 module 动态导入可晚于 map 执行，未扫描必须 fail-closed")
+        prior_module_safe = ('<script type="module">window.C = {};</script>'
+                             '<script type="module">/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(prior_module_safe), [],
+                        "B151 map 自身为后置 module 时，前置 module 的直接写入先于 map，不得误报")
+        prior_classic_safe = ('<script>window.C = {};</script>'
+                              '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(prior_classic_safe), [],
+                        "B152 前置 classic 顶层直接写入先于 map，不得误报")
+        prior_module_import_safe = ('<script type="module">import "./early.js";</script>'
+                                    '<script type="module">/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(prior_module_import_safe), [],
+                        "B153 map 自身为后置 module 时，前置 module 静态依赖先于 map，不得误报")
+        prior_module_import_unsafe = ('<script type="module">import "./early.js";</script>'
+                                      '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        prior_module_import_problems = cr.find_cue_map_overwrites(prior_module_import_unsafe)
+        tc.assert_true(len(prior_module_import_problems) == 1
+                       and "外部 import" in prior_module_import_problems[0],
+                       "B154 classic map 时前置 inline module 延迟执行，静态依赖必须 fail-closed")
+        prior_timeout = ('<script>setTimeout(() => { window.C = {}; }, 0);</script>'
+                         '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        prior_timeout_hits = cr.find_cue_map_overwrites(prior_timeout)
+        tc.assert_true(len(prior_timeout_hits) == 1 and "再次初始化" in prior_timeout_hits[0],
+                       "B155 前置脚本内可延迟执行且写 CUE-MAP 的回调不得整段豁免")
+        prior_function = ('<script>function reset() { window.C = {}; }</script>'
+                          '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        prior_function_hits = cr.find_cue_map_overwrites(prior_function)
+        tc.assert_true(len(prior_function_hits) == 1 and "再次初始化" in prior_function_hits[0],
+                       "B156 前置函数体内可延迟执行且写 CUE-MAP 的路径不得整段豁免")
+        prior_iife = ('<script>(function () { window.C = {}; })();</script>'
+                      '<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(prior_iife), [],
+                        "B157 前置立即执行函数已同步完成，不得误判为延迟覆盖")
+        later_export_all = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                            '<script type="module">export * from "./reset.js";</script>')
+        later_export_all_problems = cr.find_cue_map_overwrites(later_export_all)
+        tc.assert_true(len(later_export_all_problems) == 1
+                       and "export-from" in later_export_all_problems[0],
+                       "B158 module export-all 依赖未扫描必须 fail-closed")
+        later_export_named = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                              '<script type="module">export {x} from "./reset.js";</script>')
+        later_export_named_problems = cr.find_cue_map_overwrites(later_export_named)
+        tc.assert_true(len(later_export_named_problems) == 1
+                       and "export-from" in later_export_named_problems[0],
+                       "B159 module 带 source 的 export-named 依赖未扫描必须 fail-closed")
+        prior_export_safe = ('<script type="module">export * from "./early.js";</script>'
+                             '<script type="module">/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>')
+        tc.assert_equal(cr.find_cue_map_overwrites(prior_export_safe), [],
+                        "B160 map 自身为后置 module 时，前置 module re-export 先于 map，不得误报")
+        later_class = ('<script>/* CUE-MAP-START */var C={};/* CUE-MAP-END */</script>'
+                       '<script>class C {}</script>')
+        later_class_hits = cr.find_cue_map_overwrites(later_class)
+        tc.assert_true(len(later_class_hits) == 1 and "class C" in later_class_hits[0],
+                       "B161 独立后续脚本的顶层类声明必须命中，不能靠同脚本语法错误代为拦截")
+        template_local = out1.replace(
+            '</script>', 'function f(){ const s=`${x}`; var C = {}; }\n</script>', 1)
+        ot, cht, pt = cr.resolve_and_apply(template_local, SCENES)
+        tc.assert_equal(pt, [], f"B33 模板插值不得破坏函数体配对并误报局部 var C：{pt}")
+        harmless_scopes = {
+            "B40 块级 let": "{ let C={}; C={}; }",
+            "B41 catch 参数": "try {} catch (C) { C={}; }",
+            "B42 for 词法绑定": "for (let C of xs) { C={}; }",
+            "B43 命名函数表达式": "const f = function C(){ C={}; };",
+            "B48 参数默认值": "function f(C={}) {}",
+            "B49 for-let 单语句体": "for (let C of [{}]) C={};",
+            "B50 for-let 初始化": "for (let C={}; false;) {}",
+            "B51 块后正则": "{} /C=/.test('');",
+            "B52 命名 generator 表达式": "const f = function* C(){ C={}; };",
+            "B53 命名类表达式": "const f = class C { m(){ C={}; } };",
+            "B56 全局成员自别名": "C = window.C;",
+            "B64 除法中的正则": "x = a / /C = {}/.source;",
+            "B65 window 形参影子": "function f(window) { window.C = {}; }",
+            "B66 计算属性方法": "const o = { [x]() { var C = {}; } };",
+            "B68 类静态块": "class X { static { var C = {}; } }",
+            "B70 for else 局部赋值": "for (let C of []) if (x) foo(); else C = {};",
+            "B71 顶层逗号自赋值": "C = C, foo;",
+            "B77 Object.assign 非 C 属性": "Object.assign(window, {foo:1});",
+            "B78 Object 形参影子": "function f(Object) { Object.assign(window, {C:{}}); }",
+            "B79 switch 块级绑定": "switch (x) { case 1: let C={}; console.log(C); }",
+            "B80 switch 跨 case 绑定": "switch (x) { case 1: let C={}; break; case 2: C={}; }",
+            "B84 strict switch 函数": "function f(){ 'use strict'; switch(x){ case 1: function C(){} } }",
+            "B87 strict 块级函数": "function f(){ 'use strict'; if(x){ function C(){} } }",
+            "B88 展开非 C 属性": "Object.assign(window, {...{foo:1}});",
+            "B91 计算参数键": "function f(C){ window[C]=1; }",
+            "B92 常量键被形参遮蔽": "const k='C'; function f(k){ window[k]={}; }",
+            "B94 非 C 常量键": "const k='X'; window[k]={};",
+        }
+        for label, stmt in harmless_scopes.items():
+            candidate = out1.replace('</script>', stmt + '\n</script>', 1)
+            oo, ch_o, pp = cr.resolve_and_apply(candidate, SCENES)
+            tc.assert_equal(pp, [], f"{label} 只作用于局部绑定，不得误报覆盖：{pp}")
+            tc.assert_true(ch_o, f"{label} 合法局部绑定仍正常写块")
+        bracket = out1.replace('</script>', "window['C'] = {};\n</script>", 1)
+        tc.assert_equal(len(cr.find_cue_map_overwrites(bracket)), 1,
+                        "B44 方括号全局覆盖只登记一次，不得双计数")
+
         mixed = dict(SCENES)
         # 分段总长与字符流不同（norm/chars 仍等长）→ 句级定位无从成立 → 未测
         mixed["1"] = {**mixed["1"], "sentences": [{"text": "龙骨", "rel_start": 0.0, "rel_end": 1.0}]}
@@ -15514,6 +16458,16 @@ def test_word_level_cue_write_face_and_contracts() -> RegressionTestCase:
 
         r, _ = _drive_check(_html(), cfg_ok)
         tc.assert_equal((len(r.errors), r.passed), (0, True), "C1 正向声明通过（词在该场旁白里）")
+        r, _ = _drive_check(dup, cfg_ok)
+        tc.assert_true(not r.passed and any("再次初始化" in e for e in r.errors),
+                       "C1b 预检复用写入侧判据，CUE-MAP 后重复初始化直接 ERROR")
+        r, _ = _drive_check(later, cfg_ok)
+        tc.assert_true(not r.passed and any("再次初始化" in e for e in r.errors),
+                       "C1c 预检同样阻断后续 script 中的全局覆盖")
+        r, _ = _drive_check(out1.replace(
+            '</script>', 'function reset(){ C = {}; } reset();\n</script>', 1), cfg_ok)
+        tc.assert_true(not r.passed and any("再次初始化" in e for e in r.errors),
+                       "C1d 预检同样阻断函数内对全局 C 的赋值")
         r, txt = _drive_check(_html(cues=False), cfg_ok)
         tc.assert_true(r.passed and "无词级 cue 声明" in txt,
                        "C2 无声明记 OK 留正证据，而不是「什么都没印」")
@@ -15643,7 +16597,12 @@ def test_word_level_cue_write_face_and_contracts() -> RegressionTestCase:
                     code = at.main()
             finally:
                 _sys.argv = saved_argv
-            return code, buf.getvalue()
+            _root89 = str(Path(tts_dir).parent.parent)
+            _log89 = buf.getvalue()
+            for _cand in (_root89, _root89.replace("\\", "\\\\"),
+                          Path(_root89).as_posix()):
+                _log89 = _log89.replace(_cand, "<TMP>")
+            return code, _log89
 
         saved_html_base = _script_env.HTML_BASE
         try:
@@ -15752,7 +16711,7 @@ def test_word_level_cue_write_face_and_contracts() -> RegressionTestCase:
             scripts.mkdir()
             for name in ("adjust_timeline.py", "preflight_check.py", "instant_preview.py",
                          "preview_capture.js", "enhance_video_audio.py", "scene_patch_render.py",
-                         "cue_resolve.py"):
+                         "cue_resolve.py", "cue_overwrite_scan.js"):
                 (scripts / name).write_text("x", encoding="utf-8")
             config_dir = tmp / "配置" / "config"
             quality = config_dir / "quality"
@@ -15780,13 +16739,23 @@ def test_word_level_cue_write_face_and_contracts() -> RegressionTestCase:
                 runner.output_file = tmp / "out.mp4"
                 runner.config = {}
                 runner.html_project = "case89"
+                def _fmsg(value):
+                    text = str(value)
+                    root_s = str(tmp)
+                    for cand in (root_s, root_s.replace("\\", "\\\\"),
+                                 Path(root_s).as_posix()):
+                        text = text.replace(cand, "<TMP>")
+                    return text
+
                 tl = runner._step_inputs("timeline")
                 registered_paths = {k: str(tl.get(k) or "__未登记__")
                                     for k in ("timeline_manifest", "cue_resolver")}
                 tc.assert_true(str(tl.get("timeline_manifest", "")).endswith("_timeline_manifest.json"),
-                               f"F1 timeline 步登记 cue 的时间记录：{tl}")
+                               f"F1 timeline 步登记 cue 的时间记录：{_fmsg(tl)}")
                 tc.assert_true(str(tl.get("cue_resolver", "")).endswith("cue_resolve.py"),
-                               f"F2 timeline 步登记 cue 的裁定真身：{tl}")
+                               f"F2 timeline 步登记 cue 的裁定真身：{_fmsg(tl)}")
+                tc.assert_true(str(tl.get("cue_overwrite_scanner", "")).endswith("cue_overwrite_scan.js"),
+                               f"F2c timeline 步登记 JS AST 覆盖扫描器：{_fmsg(tl)}")
                 # 登记面与取数面必须是同一文件：往登记路径写内容，取数函数（按
                 # tts_dir.parent 推导）必须读得到——两处路径写法分叉时这条即红。
                 Path(tl["timeline_manifest"]).write_text(
@@ -15797,12 +16766,18 @@ def test_word_level_cue_write_face_and_contracts() -> RegressionTestCase:
                                 "F2b 登记的路径就是取数函数真正读取的文件（登记 A 处、读取 B 处＝该项永久空转）")
                 tc.assert_true(str(runner._step_inputs("preflight").get("cue_resolver", "")).endswith(
                     "cue_resolve.py"), "F3 preflight 步也登记同一真身（两个消费者各自登记读取路径）")
+                tc.assert_true(str(runner._step_inputs("preflight").get("cue_overwrite_scanner", "")).endswith(
+                    "cue_overwrite_scan.js"), "F3b preflight 步登记 JS AST 覆盖扫描器")
                 pf_fp0 = pr.compute_inputs_fingerprint(runner._step_inputs("preflight"))
                 fp0 = pr.compute_inputs_fingerprint(tl)
                 for k in ("timeline_manifest", "cue_resolver"):
                     tc.assert_true(Path(tl.get(k) or "__未登记__").exists(),
                                    f"F4 登记的夹具路径必须真的在位（不存在时哈希退化成 notfound "
-                                   f"常量＝该项零贡献，F5 会变成空跑）：{tl.get(k)}")
+                                   f"常量＝该项零贡献，F5 会变成空跑）：{_fmsg(tl.get(k))}")
+                preview_inputs = runner._step_inputs("preview")
+                tc.assert_true(str(preview_inputs.get("cue_resolver", "")).endswith("cue_resolve.py"),
+                               f"F10 preview 步登记静态声明扫描真身：{_fmsg(preview_inputs)}")
+                preview_fp0 = pr.compute_inputs_fingerprint(preview_inputs)
                 (scripts / "cue_resolve.py").write_text("y", encoding="utf-8")
                 fp1 = pr.compute_inputs_fingerprint(runner._step_inputs("timeline"))
                 tc.assert_true(fp1 != fp0,
@@ -15810,16 +16785,136 @@ def test_word_level_cue_write_face_and_contracts() -> RegressionTestCase:
                 pf_fp1 = pr.compute_inputs_fingerprint(runner._step_inputs("preflight"))
                 tc.assert_true(pf_fp1 != pf_fp0,
                                "F6 同一真身也令 preflight 指纹变化（预检判据改了不得复用旧结论）")
+                (scripts / "cue_overwrite_scan.js").write_text("y", encoding="utf-8")
+                tl_fp_scanner = pr.compute_inputs_fingerprint(runner._step_inputs("timeline"))
+                pf_fp_scanner = pr.compute_inputs_fingerprint(runner._step_inputs("preflight"))
+                tc.assert_true(tl_fp_scanner != fp1,
+                               "F13 改 AST 扫描器字节 → timeline 指纹变化（覆盖判据不得复用旧结论）")
+                tc.assert_true(pf_fp_scanner != pf_fp1,
+                               "F14 改 AST 扫描器字节 → preflight 指纹变化（覆盖判据不得复用旧结论）")
+                preview_fp1 = pr.compute_inputs_fingerprint(runner._step_inputs("preview"))
+                tc.assert_true(preview_fp1 != preview_fp0,
+                               "F11 改声明扫描真身字节 → preview 指纹变化（不得复用旧声明计数）")
+                runner.accept_cue_reveal_untested = True
+                preview_fp_accept = pr.compute_inputs_fingerprint(runner._step_inputs("preview"))
+                tc.assert_true(preview_fp_accept != preview_fp1,
+                               "F12 CUE 未测放行开关进入 preview 指纹（严格模式不得复用放行结论）")
+                runner.accept_cue_reveal_untested = False
                 (temp / "_timeline_manifest.json").write_text('{"scenes":[]}', encoding="utf-8")
                 fp2 = pr.compute_inputs_fingerprint(runner._step_inputs("timeline"))
                 tc.assert_true(fp2 != fp1, "F7 时间记录换了 → timeline 指纹变化（换 TTS 后 cue 不得用旧时刻）")
+                # F17-F18：预览步也登记同一份对齐记录（2026-12-04 复盘 P1-c 的生效前提）。
+                # 独立第二数由 `instant_preview` 现读该文件，只登记在 timeline 面即
+                # "换了对齐、预览结论仍是上一轮的数"——A06 的第二个实例点。
+                pv_inputs = runner._step_inputs("preview")
+                pv_mf = Path(pv_inputs.get("timeline_manifest") or "__未登记__")
+                tc.assert_true(pv_mf.name == "_timeline_manifest.json" and pv_mf.exists(),
+                               f"F17 preview 步登记的对齐记录路径必须真的在位：{_fmsg(pv_inputs.get('timeline_manifest'))}")
+                pv_fp0 = pr.compute_inputs_fingerprint(pv_inputs)
+                (temp / "_timeline_manifest.json").write_text(
+                    '{"scenes":[{"scene_id":"1"}]}', encoding="utf-8")
+                pv_fp1 = pr.compute_inputs_fingerprint(runner._step_inputs("preview"))
+                tc.assert_true(pv_fp1 != pv_fp0,
+                               "F18 对齐记录字节换了 → preview 指纹同样变化（只登记不生效＝A06 同族）")
             finally:
                 pr.SCRIPTS, pr.CONFIG_DIR = saved_env
         tc.assert_true((script_dir / "cue_resolve.py").exists(),
                        "F8 真实登记的裁定真身在盘上存在（缺失路径退化成常量＝该项零贡献）")
         registered = registered_paths["cue_resolver"]
         tc.assert_true(registered.startswith(str(scripts)),
-                       f"F9 上述指纹确由受控夹具算出，未污染真实脚本面：{registered}")
+                       f"F9 上述指纹确由受控夹具算出，未污染真实脚本面：{_fmsg(registered)}")
+        export_manifest = (script_dir.parent.parent / "AI视频制作工作流模板"
+                           / "发布仓导出清单_方案B.md")
+        if export_repo_face(tc) == "published":
+            tc.assert_true((script_dir / "cue_overwrite_scan.js").is_file(),
+                           "F15 公开面携带 CUE AST 扫描器（清单 §2.1 登记的运行时依赖）")
+        else:
+            tc.assert_true(export_manifest.is_file(), "F15 发布仓导出清单须在位（新运行时依赖的登记载体）")
+            if export_manifest.is_file():
+                tc.assert_true("| `cue_overwrite_scan.js` |" in export_manifest.read_text(encoding="utf-8"),
+                               "F16 CUE AST 扫描器必须进入发布闭包，避免公开面缺件阻断所有 CUE 项目")
+
+        # ═════════════════════════════════════════════════════════════════
+        # G. 档位不写回渲染 HTML，改由同源解析报告承载（2026-12-18 R4）
+        #    验收口径：非执行诊断注记（锚点/占比/证据等级）不进入渲染 HTML 字节，
+        #    避免纯注记变化改变脚本体哈希→无视觉变化却触发整片重渲；档位读数由
+        #    `resolve_and_apply_with_report` 的同源解析报告行与验证记录承载。
+        #    旧块（带注）只读器保留兼容，但生产写盘块必须零注且仍是合法 JS number。
+        # ═════════════════════════════════════════════════════════════════
+        gp = cr.parse_cue_map(out1)
+        tc.assert_equal(gp["has_block"], True, "G1 写入产物可被唯一读取器读回")
+        tc.assert_equal(gp["problems"], [], f"G1b 自家写盘器出的块不得自读异常：{gp['problems']}")
+        tc.assert_equal(sorted(gp["entries"]), ["s1:3层", "s2:开裂"],
+                        "G2 键集合与运行期取数同形制（`场景:词`）")
+        tc.assert_equal([gp["entries"][k]["anchor"] for k in ("s1:3层", "s2:开裂")],
+                        [None, None],
+                        "G2b 生产写盘不再把档位注记写回渲染 HTML（R4 非执行注记不入渲染面）")
+        tc.assert_equal([gp["entries"][k]["t"] for k in ("s1:3层", "s2:开裂")],
+                        [T1, T2], "G2c 读回值与写入值逐位相等（读取器不改变量纲）")
+        rep_html, rep_changed, rep_problems, rep_lines = cr.resolve_and_apply_with_report(
+            _html(), SCENES)
+        tc.assert_equal((rep_html, rep_changed, rep_problems), (out1, True, []),
+                        "G3 带报告入口与 write 面同源同字节（报告不回写 HTML）")
+        tc.assert_true(any("档位普查 2 条" in x and "char 2" in x for x in rep_lines)
+                       and not any("降档" in x for x in rep_lines),
+                       f"G3b 档位由同源解析报告行承载（全实测 2 条、无降档）：{rep_lines}")
+        block_body = out1[out1.index(cr._BLOCK_START):out1.index(cr._BLOCK_END)]
+        noted = [ln for ln in block_body.splitlines() if "//" in ln]
+        tc.assert_equal(len(noted), 0,
+                        "G4a 写盘块零档位注（R4：诊断注记不再改变脚本体哈希、不触发无视觉变化重渲）")
+        tc.assert_true("//" not in block_body,
+                       "G4a2 整块无行尾注（防注记以别种字样回流渲染面）")
+        tc.assert_true(re.findall(r'"([^"]+)"\s*:', block_body)
+                       == ["s1:3层", "s2:开裂"],
+                       "G4b 整块抽键仍只有这两枚真键（消费面 WARN 不被注释带偏）")
+        tc.assert_equal(block_body.splitlines()[1], "var C = {",
+                        "G4c `var C = {` 仍是块内首个 `{` 赋值（消费面按它取变量名）")
+        tc.assert_true(all(isinstance(e["t"], float) for e in gp["entries"].values()),
+                       "G4d 值落为 JS number，未被注释形制带成字符串")
+        hostile = cr.format_cue_map([("s1:词", 1.0, {"anchor": 'x", y": 1'})])
+        tc.assert_true(re.findall(r'"([^"]+)"\s*:', hostile) == ["s1:词"],
+                       f"G5 旧块注记兼容：hostile 档位值也不得产第二枚键（_comment_safe 唯一收口）：{hostile}")
+        bypass = '  "s1:词": 1.0,  // 锚点=x", y": 1'
+        tc.assert_true(re.findall(r'"([^"]+)"\s*:', bypass) != ["s1:词"],
+                       "G5b 反面对照：同一根正则面对未转义的档位注必须抽出假键（否则 G5 恒真即空跑）")
+        old_block = cr.format_cue_map([("s1:3层", T1), ("s2:开裂", T2)])
+        tc.assert_equal(cr.anchor_census(old_block)[0], {"未物化": 2},
+                        "G6 旧块/无注块读成未物化，不得洗成 char")
+        tc.assert_equal(len(cr.anchor_census(old_block)[1]), 2,
+                        "G6b 未物化条目进降档榜（旧块只读面仍可见，而非静默清零）")
+        down_rec = json.loads(json.dumps(MANIFEST, ensure_ascii=False))
+        down_rec["scenes"][1]["chars"][NORM2.find("开")][2] = 0
+        down_scenes = {str(s["scene_id"]): s for s in down_rec["scenes"]}
+        down_html, chd, pd_, down_lines = cr.resolve_and_apply_with_report(
+            _html(), down_scenes)
+        tc.assert_equal((chd, pd_), (True, []),
+                        f"G7 句级降级是合法裁定而非写入异常，不得拒写整块：{pd_}")
+        gpd = cr.parse_cue_map(down_html)
+        tc.assert_equal(gpd["entries"]["s2:开裂"]["anchor"], None,
+                        "G7b 降档同样不把档位注记写回渲染 HTML（R4 单源写盘）")
+        tc.assert_equal(gpd["entries"]["s2:开裂"]["matched_ratio"], None,
+                        "G7c 占比同样不写回渲染 HTML（R4 单源写盘）")
+        tc.assert_true(any("降档 s2「开裂」" in x and "锚点=sentence" in x
+                           and "占比=0.5" in x and "证据等级=sentence_downgraded" in x
+                           for x in down_lines),
+                       f"G7c2 降档档位/占比/证据等级由同源解析报告行承载：{down_lines}")
+        tc.assert_equal(gpd["entries"]["s2:开裂"]["t"], 0.0,
+                        "G7d 降档取句级起口（不得沿用被降级的字符时刻）")
+        tc.assert_equal(gpd["entries"]["s1:3层"]["anchor"], None,
+                        "G7e 同块内其他条目同样不携带档位注（R4 单源写盘）")
+        tc.assert_true(any("档位普查 2 条" in x and "char 1" in x and "sentence 1" in x
+                           for x in down_lines),
+                       f"G8 普查分桶由同源报告行给出：{down_lines}")
+        legacy_html = ('<div data-scene-id="s1"></div><script>' + cr.format_cue_map([
+            ("s1:3层", T1, {"anchor": "char", "matched_ratio": 1.0}),
+            ("s2:开裂", 0.0, {"anchor": "sentence", "matched_ratio": 0.5})])
+            + '</script>')
+        lines = cr.format_anchor_census_lines(legacy_html)
+        tc.assert_true(any("档位普查 2 条" in x and "char 1" in x and "sentence 1" in x for x in lines)
+                       and any("降档 s2「开裂」锚点=sentence 占比=0.5 t=0.0" in x for x in lines),
+                       f"G9 旧块读取面仍可逐条点名（兼容历史写盘产物）：{lines}")
+        tc.assert_equal(cr.format_anchor_census_lines(_html(cues=False)), [],
+                        "G10 无块不产行，不得印空表冒充已测")
 
         tc.mark_passed()
     except Exception as e:
@@ -18520,24 +19615,46 @@ def test_delivery_notes_name_mismatch_attributed() -> RegressionTestCase:
             tc.assert_equal(mq.find_mismatched_delivery_notes(notes), [],
                             "A1 同层无说明文件须返回空列表（不是 None）")
 
-            # B. 有错名 → 列出候选，文案含期望名与零重渲修法
-            (tmp / "交付说明_错名A.md").write_text("x", encoding="utf-8")
-            (tmp / "交付说明_错名B.md").write_text("x", encoding="utf-8")
-            cands = mq.find_mismatched_delivery_notes(notes)
-            tc.assert_equal(cands, ["交付说明_错名A.md", "交付说明_错名B.md"],
-                            "B1 错名候选须按名排序全部列出")
+            # B. 有**可核关联证据**的错名 → 列出候选，文案含期望名与零重渲修法
+            #    归因收窄（2026-12-07 A1 交付恢复整改）：旧实现把同层**全部**历史说明都列成
+            #    本项目错名候选。`成果文件/` 是常驻多项目目录（现读上百份说明），于是一轮缺
+            #    说明就在归因里把无关项目点名一遍，读者反而看不出"这版究竟是建错名还是没建"，
+            #    且证据随项目数线性增长（C 组那条实测 3295 字符）。现只认两类证据：
+            #      ① 同修订族（`_script_env.revision_base_stem` 单源）；② 正文引用目标片名/项目名。
+            #    收窄不是放宽：B1 要求两类证据**各自**都能命中，F1 要求无证据时不得猜文件名。
+            (tmp / "交付说明_正确名_修订01.md").write_text("x", encoding="utf-8")   # ①族证据
+            (tmp / "交付说明_别的项目名.md").write_text(
+                "本说明对应成片《正确名.mp4》，2026-10-15 交付。", encoding="utf-8")  # ②正文引用
+            (tmp / "交付说明_无关历史项目.md").write_text("x", encoding="utf-8")      # 无证据
+            cands = mq.find_mismatched_delivery_notes(
+                notes, video_name="正确名.mp4", project_name="正确名")
+            tc.assert_equal(cands, sorted(["交付说明_正确名_修订01.md", "交付说明_别的项目名.md"]),
+                            "B1 候选只由两类可核证据支撑（族/正文各一枚），无证据件不得混入")
             text = mq.format_notes_name_mismatch(notes, cands)
             tc.assert_true("交付说明_正确名.md" in text, "B2 文案须点名期望文件名（推导名）")
             tc.assert_true("paths.video_name" in text,
                            "B3 文案须点名权威源，不得只说名字不对")
             tc.assert_true("--step completion_report" in text, "B4 文案须给出单步补写动作")
             tc.assert_true("零重渲" in text, "B5 文案须写明成本档（避免人去重跑全链）")
+            # B6 证据②的两个键各自独立：只声明项目名时，正文只写片名的那份不该命中。
+            tc.assert_equal(
+                mq.find_mismatched_delivery_notes(notes, video_name="别的片名.mp4",
+                                                  project_name="正确名"),
+                sorted(["交付说明_正确名_修订01.md", "交付说明_别的项目名.md"]),
+                "B6 project_name 单独成立即算关联证据（两键是"
+                "『任一命中』而非『须同时命中』）")
+            tc.assert_equal(
+                mq.find_mismatched_delivery_notes(notes),
+                ["交付说明_正确名_修订01.md"],
+                "B7 未声明任何键时退回族证据（standalone 跑法不猜正文）")
 
             # C. 不列自己（推导名在场时不该把它报成错名件）
             notes.write_text("y", encoding="utf-8")
-            tc.assert_equal(mq.find_mismatched_delivery_notes(notes),
-                            ["交付说明_错名A.md", "交付说明_错名B.md"],
-                            "C1 候选须排除推导名自身")
+            tc.assert_equal(
+                mq.find_mismatched_delivery_notes(
+                    notes, video_name="正确名.mp4", project_name="正确名"),
+                sorted(["交付说明_正确名_修订01.md", "交付说明_别的项目名.md"]),
+                "C1 候选须排除推导名自身")
             notes.unlink()
 
             # D. 目录不存在 → 空列表（可扫描且为空），非 None
@@ -18564,11 +19681,18 @@ def test_delivery_notes_name_mismatch_attributed() -> RegressionTestCase:
                 d2 = Path(td)
                 n2 = d2 / "交付说明_target.md"
                 (d2 / "交付说明_other.md").write_text("x", encoding="utf-8")
-                got = mq.find_mismatched_delivery_notes(n2)
-                tc.assert_equal(got, ["交付说明_other.md"], "F1 错名态须可辨")
+                got = mq.find_mismatched_delivery_notes(
+                    n2, video_name="target.mp4", project_name="target")
+                tc.assert_equal(got, [], "F1 无关联证据的同期文件不得被猜成本项目错名候选")
                 (d2 / "交付说明_other.md").unlink()
                 tc.assert_equal(mq.find_mismatched_delivery_notes(n2), [],
                                 "F2 未建态须与错名态区分（空列表）")
+                # F3 族证据单独成立即可：修订轮沿用基础名说明时（读写侧分离的既有惯例），
+                #    归因仍要点名那份文件，否则"建错名字"又回到"没建"的误报。
+                (d2 / "交付说明_target_修订02.md").write_text("x", encoding="utf-8")
+                tc.assert_equal(mq.find_mismatched_delivery_notes(n2),
+                                ["交付说明_target_修订02.md"],
+                                "F3 同修订族即使无正文引用也须被点名（族证据独立生效）")
 
             # G. 非 md 与子目录不得混入候选
             (tmp / "交付说明_目录.md").mkdir()
@@ -20048,6 +21172,9 @@ def test_bar_overflow_gate_adjudicates_container_overflow() -> RegressionTestCas
                 if bar_rules_payload is not None:
                     argv.append(f"--bar-overflow-rules="
                                 f"{_rules_file(tmp, bar_rules_payload, 'bar_rules.json')}")
+                argv.append("--cue-reveal-rules=" + str(_rules_file(tmp, {
+                    "cue_reveal_sync": {"pre_seconds": 0.15, "post_seconds": 0.35,
+                                        "visible_opacity_min": 0.05}}, 'cue_rules.json')))
                 cmds = []
 
                 def fake_run(cmd, *a, **k):
@@ -20090,7 +21217,11 @@ def test_bar_overflow_gate_adjudicates_container_overflow() -> RegressionTestCas
 
         saved_argv = list(sys.argv)
         SCENES = {"scenes": [{"sceneId": 1, "frame": "start", "time": 3.0,
-                              "file": "scene_1_start.png"}]}
+                              "file": "scene_1_start.png"}],
+                  "composition_size": {"width": 1080, "height": 1920,
+                                       "source": "data-width/data-height", "valid": True},
+                  "timeline_driver": {"status": "ok", "via": "tl"},
+                  "missing_assets": []}
 
         def _line(cmds):
             """最后一次子进程的命令行；一次都没跑即返回空串，让对应断言自己转红而不是截断用例。"""
@@ -20169,7 +21300,7 @@ def test_bar_overflow_gate_adjudicates_container_overflow() -> RegressionTestCas
         # ── E 取数面锚定（JS 无行为接缝可跑：云端 runner 无 Chrome，故按源码面锁契约） ──
         js = (script_dir / "preview_capture.js").read_text(encoding="utf-8")
         bar_start = js.index("async function measureBarOverflow")
-        bar_body = js[bar_start:js.index("async function main")]
+        bar_body = js[bar_start:js.index("async function measureCueRevealSync")]
         tc.assert_true("if (disp !== 'flex' && disp !== 'inline-flex') continue;" in bar_body
                        and "if (al !== 'flex-end' && al !== 'end') continue;" in bar_body,
                        "E1 结构识别＝computed display:flex/inline-flex 且子项底部对齐（容器识别无阈值参数）")
@@ -20236,6 +21367,841 @@ def test_bar_overflow_gate_adjudicates_container_overflow() -> RegressionTestCas
         import traceback
         tc.mark_failed("bar overflow gate error: " + str(e) + "\n"
                        + traceback.format_exc())
+    return tc
+
+
+def test_cue_reveal_sync_gate() -> RegressionTestCase:
+    """CUE 揭示时序门禁：四态裁定、主链接线与取数面契约。
+
+    A 阈值取数面：权威阈值可读 + 七种断链形态（缺件／不可解析／缺节／缺键／
+      零值／越界／布尔冒充数值）
+    B 裁定面：FAIL / UNTESTED / NOT_APPLICABLE / PASS 四态与优先级，含节点身份、
+      运行期键集合与原因专属字段契约
+    C 端到端面：`instant_preview.py` 主链跑真样本的退出码、findings、放行留痕与归因文案
+    D 取数结构守卫：JS 侧三类核心形态、全程走 `cue_resolve` 公开函数（不复制第二份
+      判据、不开文件不自拼正则）、档位普查接进 timeline 写盘路径
+    E 独立第二数面：写盘 CUE-MAP 档位与对齐记录重放值逐条对撞（档位／值／陈旧／
+      断链四桶 + 通过态留痕计数）
+
+    变异（M42–M49 逐枚跑到对位断言原文）：
+    M42 摘掉 `if anchor_facts is not None:` 总闸 → E 组 8 条 + C 组 10 条
+        （独立第二数整条腿退出裁定；E10/E10b/E13/E14/E15 与 B1/C1 仍绿＝只控制本腿）
+    M43 `if gaps:` 短路 → E11/E11b/C19/C19b/C20b（缺口只印不改退出码；
+        E11c/C20c 仍绿＝留痕计数照常写）
+    M44 取数断链返回 PASS → E12/C21/C22（"没跑成"被洗成"跑过且干净"；
+        E12b/C21b/C22b 仍绿＝只写归因文案不够，裁定态必须独立钉）
+    M45 值对撞容差放大成 999 → E3/E3b/E11/E11b/E11c/C19/C19b/C20b/C20c
+        （E1/E1d/E2x/E15 仍绿＝值相符的正例不该被带成假红）
+    M46 `if tier != cr.ANCHOR_CHAR:` 短路 → E2b（句级降档对门禁不可见；
+        档位计数／值对撞／陈旧判定各有独立腿）
+    M47 裁定文件不落 `anchor_replay` → C18b/C18c/C20c（PASS 轮 findings 为空，
+        留痕是唯一正证据；E10c 仍绿＝裁定侧 meta 照常带）
+    M48 主链丢弃取数归因 → C21/C21b/C22/C22b（E 组全绿＝函数本体可用，
+        红必须落在端到端：条文在生效路径上没有载体即 A06 同族）
+    M49 timeline 写盘路径不印档位普查 → D11（读数退回 CLI 单面，流水线零留痕）
+    """
+    tc = RegressionTestCase(
+        "cue_reveal_sync_gate",
+        "验证 CUE 前可见/缺键/不可见判 FAIL，取数断链判 UNTESTED，无声明判 N/A，并锁定预览主链接线"
+    )
+    try:
+        import contextlib
+        import inspect
+        import io
+        import json
+        import tempfile
+        from types import SimpleNamespace
+        from PIL import Image
+        import cue_resolve as cr
+        import instant_preview as ip
+        import _gate_status as gs
+
+        script_dir = Path(__file__).parent
+        rules, why = ip.load_cue_reveal_rules()
+        tc.assert_true(rules is not None and why is None, f"A0 权威阈值可读：{why}")
+        if rules is None:
+            raise RuntimeError("cue_reveal_sync 阈值断链，后续断言无从执行")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cases = [
+                (tmp / "missing.json", "A1 缺文件"),
+                (tmp / "bad.json", "A2 不可解析"),
+                (tmp / "no_section.json", "A3 缺节"),
+                (tmp / "no_key.json", "A4 缺键"),
+                (tmp / "zero.json", "A5 秒数为零"),
+                (tmp / "opacity.json", "A6 不透明度越界"),
+                (tmp / "bool.json", "A7 布尔值不得充当数值阈值"),
+            ]
+            (tmp / "bad.json").write_text("{bad", encoding="utf-8")
+            (tmp / "no_section.json").write_text(json.dumps({"other": 1}), encoding="utf-8")
+            (tmp / "no_key.json").write_text(json.dumps({"cue_reveal_sync": {"pre_seconds": 0.1}}), encoding="utf-8")
+            (tmp / "zero.json").write_text(json.dumps({"cue_reveal_sync": {
+                "pre_seconds": 0, "post_seconds": 0.3, "visible_opacity_min": 0.05}}), encoding="utf-8")
+            (tmp / "opacity.json").write_text(json.dumps({"cue_reveal_sync": {
+                "pre_seconds": 0.1, "post_seconds": 0.3, "visible_opacity_min": 1.2}}), encoding="utf-8")
+            (tmp / "bool.json").write_text(json.dumps({"cue_reveal_sync": {
+                "pre_seconds": True, "post_seconds": 0.3, "visible_opacity_min": 0.05}}), encoding="utf-8")
+            for path, label in cases:
+                got, reason = ip.load_cue_reveal_rules(path)
+                _r_san = (reason or "").replace(str(tmp), "<TMP>").replace(tmp.name, "<TMP>")
+                tc.assert_true(got is None and bool(reason),
+                               f"{label} fail-closed：{got} / {_r_san}")
+
+        def _node(status, reason="", **kw):
+            base = {"scene": "s1", "cue": "词", "key": "s1:词", "selector": "#x",
+                    "status": status, "reason": reason, "cue_at": 2.0,
+                    "pre_at": 1.85, "post_at": 2.35,
+                    "pre_opacity": 0.0, "post_opacity": 1.0,
+                    "pre_area": 0.0, "post_area": 100.0,
+                    "pre_css_visible": False, "post_css_visible": True,
+                    "pre_visible": False, "post_visible": True}
+            base.update(kw)
+            return base
+
+        good = {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+                "time_src": "T-block", "nodes": [_node("PASS")]}
+        early = {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+                 "time_src": "T-block", "nodes": [
+            _node("FAIL", "visible_before_cue", pre_opacity=1.0, pre_area=100.0,
+                  pre_css_visible=True, pre_visible=True)]}
+        invisible = {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+                     "time_src": "T-block", "nodes": [
+            _node("FAIL", "not_visible_at_cue", post_opacity=1.0, post_area=0.0,
+                  post_css_visible=True, post_visible=False)]}
+        missing = {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+                   "time_src": "T-block", "nodes": [_node("FAIL", "cue_key_missing")]}
+        untested = {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+                    "time_src": "S-block", "nodes": [
+                        _node("UNTESTED", "time_source_unavailable")]}
+        na = {"declarations": 0, "keys": [], "time_src": "T-block", "nodes": []}
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(good, rules)[0], gs.PASS, "B1 同步件 PASS")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(early, rules)[0], gs.FAIL, "B2 CUE 前可见 FAIL")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(invisible, rules)[0], gs.FAIL, "B3 CUE 时不可见 FAIL")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(missing, rules)[0], gs.FAIL, "B4 缺键 FAIL")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(untested, rules)[0], gs.UNTESTED, "B5 时间源断链 UNTESTED")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(na, rules)[0], gs.NOT_APPLICABLE, "B6 无声明 N/A")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(None, rules)[0], gs.UNTESTED, "B7 缺取数段 UNTESTED")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"fatal": "cue_map_unavailable", "declarations": 2}, rules)[0], gs.FAIL,
+            "B8 运行期无 CUE-MAP 是确定性 FAIL")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 2, "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [_node("PASS")]}, rules)[0], gs.UNTESTED,
+            "B9 声明与取数枚数不符不得读成 PASS")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [{"status": "PASS"}]}, rules)[0], gs.UNTESTED,
+            "B10 缺读数字段的 PASS 节点不得洗成通过")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 0, "nodes": [_node("FAIL", "cue_key_missing")]}, rules)[0],
+            gs.UNTESTED, "B11 零声明却带回节点＝取数面不一致，不得判 N/A")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": False,
+             "time_src": "T-block", "nodes": [_node("PASS")]}, rules)[0], gs.UNTESTED,
+            "B12 未确认可 seek 时间轴时即使节点自称 PASS 也未测")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "none", "nodes": [_node("PASS")]}, rules)[0], gs.UNTESTED,
+            "B13 场景时刻源缺失时即使节点自称 PASS 也未测")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [_node("PASS", pre_visible=True)]}, rules)[0],
+            gs.UNTESTED, "B14 PASS 节点与可见性布尔读数矛盾时不得放行")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "has_cue_map": False, "has_timeline": True,
+             "time_src": "T-block", "nodes": [_node("PASS")]}, rules)[0], gs.FAIL,
+            "B15 has_cue_map=false 即使没有 fatal 也须确定性 FAIL")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": False,
+             "time_src": "none", "nodes": [_node("FAIL", "cue_key_missing")]}, rules)[0],
+            gs.FAIL, "B16 已测 FAIL 优先于时间轴/时刻源未测")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [_node("PASS", post_opacity=0.0)]}, rules)[0],
+            gs.UNTESTED, "B17 PASS 节点不得带 post_visible=true/post_opacity=0 的矛盾读数")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [_node("PASS", cue_at=-999.0)]}, rules)[0],
+            gs.UNTESTED, "B18 负时刻或乱序采样不得判 PASS")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"fatal": "declaration_identity_mismatch", "expected_keys": ["s1:词"],
+             "actual_keys": ["s1:别"]}, rules)[0], gs.FAIL,
+            "B19 同条数但场景/CUE 身份不同是确定性 FAIL")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"fatal": "declaration_identity_unreadable", "actual_keys": None}, rules)[0],
+            gs.UNTESTED, "B20 身份列表缺失时不得洗成通过")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"fatal": "declaration_identity_unreadable", "actual_keys": None,
+             "keys": ["s1:词"],
+             "nodes": [_node("FAIL", "visible_before_cue", pre_opacity=1.0, pre_area=100.0,
+                             pre_css_visible=True, pre_visible=True)]}, rules)[0],
+            gs.FAIL, "B21 身份列表不可读不得降级已测 FAIL")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [_node("PASS", pre_at=2.0, post_at=2.0)]}, rules)[0],
+            gs.UNTESTED, "B22 零长度前后窗不得判 PASS")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [{"status": "FAIL"}]}, rules)[0],
+            gs.UNTESTED, "B23 缺身份与读数的畸形 FAIL 不得享有 FAIL 优先级")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [_node("PASS", pre_at=1.0, post_at=3.0)]}, rules)[0],
+            gs.UNTESTED, "B24 前后窗顺序正确但偏移不符阈值仍不得判 PASS")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [
+                 {"scene": "s1", "cue": "词", "key": "s1:词", "selector": "#x",
+                  "status": "FAIL", "reason": "cue_outside_scene"}]}, rules)[0],
+            gs.UNTESTED, "B25 cue_outside_scene 缺时刻/场窗读数时是畸形 FAIL，不得享有 FAIL 优先级")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [
+                 _node("FAIL", "cue_outside_scene", cue_at=3.0, scene_start=0.0,
+                       scene_end=2.0, time_src="T-block")]}, rules)[0],
+            gs.FAIL, "B26 读数完整且确实越场的 cue_outside_scene 仍判 FAIL")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [
+                 _node("PASS", scene="s2", cue="别", key="s2:别")]}, rules)[0],
+            gs.UNTESTED, "B27 节点键与运行期声明键集合不一致不得判 PASS")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [
+                 _node("PASS", scene="s2", cue="别", key="s1:词")]}, rules)[0],
+            gs.UNTESTED, "B28 节点 key 必须等于 scene:cue，内部身份失配不得判 PASS")
+        duplicate_pass = _node("PASS")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 2, "keys": ["s1:词", "s1:词"], "has_cue_map": True,
+             "has_timeline": True, "time_src": "T-block",
+             "nodes": [duplicate_pass, dict(duplicate_pass)]}, rules)[0],
+            gs.PASS, "B29 同键多元素按多重集合核对，不得因重复键误判身份失配")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True, "has_timeline": True,
+             "time_src": "T-block", "nodes": [_node("FAIL", "unknown_reason")]}, rules)[0],
+            gs.UNTESTED, "B30 未知 FAIL 原因无字段契约，不得直接信任为已测 FAIL")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(
+            {"fatal": "declaration_identity_unreadable", "actual_keys": None,
+             "nodes": [_node("FAIL", "visible_before_cue", pre_opacity=1.0, pre_area=100.0,
+                             pre_css_visible=True, pre_visible=True)]}, rules)[0],
+            gs.UNTESTED, "B31 运行期声明键也不可读时，孤立节点自称 FAIL 不得直接升级")
+
+        # ── E 组：独立第二数（2026-12-04 复盘 P1）────────────────────────────
+        # 验收口径不接受"日志里出现了档位字样"：判据须落在**写盘产物本身可判定**
+        # （CUE-MAP 同区物化档位）与**门禁消费了独立于写盘块的第二个数**（对齐记录重放
+        # 的词级时刻）两处，故本组既有块↔重放的正反对撞，也有取数断链的 fail-closed。
+        _MANIFEST_OK = {"scenes": [{"scene_id": "s1", "method": "asr_forced",
+                                    "norm": "好词",
+                                    "chars": [[1.0, 1.4, 1], [2.0, 2.4, 1]],
+                                    "sentences": [{"text": "好词", "rel_start": 0.0,
+                                                   "rel_end": 3.0}]}]}
+
+        def _block(t=2.0, anchor="char", ratio=1.0, meta=True):
+            entry = ("s1:词", t) if not meta else (
+                "s1:词", t, {"anchor": anchor, "matched_ratio": ratio})
+            return cr.format_cue_map([entry])
+
+        def _html(block_text):
+            return ('<div data-scene-id="s1"><span data-cue-at="词">x</span></div>'
+                    '<script>var T={s1:0};' + block_text + '</script>')
+
+        def _facts(block_text, manifest_obj):
+            with tempfile.TemporaryDirectory() as td3:
+                mp = Path(td3) / "_timeline_manifest.json"
+                if manifest_obj is not None:
+                    mp.write_text(json.dumps(manifest_obj, ensure_ascii=False),
+                                  encoding="utf-8")
+                f_, w_ = ip.load_cue_anchor_facts(_html(block_text), mp)
+                if isinstance(w_, str):
+                    w_ = w_.replace(str(td3), "<TMP>").replace(Path(td3).name, "<TMP>")
+                return f_, w_
+
+        facts, why = _facts(_block(), _MANIFEST_OK)
+        tc.assert_true(facts is not None and why is None, f"E1 正例取数成功：{why}")
+        tc.assert_equal(facts["entries"], 1, "E1b 条目数取自写盘块而非声明计数")
+        tc.assert_equal(facts["tiers"], {"char": 1}, "E1c 档位取自重放结果而非块内注记")
+        for bucket in ("value_mismatch", "sentence_tier", "tier_stale",
+                       "scene_missing", "recheck_not_pass"):
+            tc.assert_equal(facts[bucket], [], f"E1d 正例的 {bucket} 桶必须为空（否则恒真）")
+        _MANIFEST_INTERP = json.loads(json.dumps(_MANIFEST_OK, ensure_ascii=False))
+        _MANIFEST_INTERP["scenes"][0]["chars"][1][2] = 0
+        facts, why = _facts(_block(0.0, meta=False), _MANIFEST_INTERP)
+        tc.assert_equal(facts["tiers"], {"sentence": 1}, "E2 插值字符重放档位为 sentence")
+        tc.assert_equal(len(facts["sentence_tier"]), 1, "E2b 降档须点名")
+        tc.assert_equal(facts["value_mismatch"], [], "E2c 值逐位相符不得被降档记录连带误报")
+        tc.assert_equal(facts["tier_stale"], [], "E2d 未物化档位的旧块不得误报档位陈旧")
+        facts, _ = _facts(_block(0.0, anchor="sentence"), _MANIFEST_INTERP)
+        tc.assert_equal(facts["tier_stale"], [], "E2e 块注与重放同为 sentence 时不报陈旧")
+        facts, _ = _facts(_block(0.0, anchor="char"), _MANIFEST_INTERP)
+        tc.assert_equal(len(facts["tier_stale"]), 1,
+                        "E2f 块注 char／重放 sentence 须点名档位陈旧（写盘后未再生成）")
+        facts, _ = _facts(_block(2.5), _MANIFEST_OK)
+        tc.assert_equal(len(facts["value_mismatch"]), 1, "E3 写盘值与对齐重放不符须点名")
+        tc.assert_equal([(x["written"], x["measured"]) for x in facts["value_mismatch"]],
+                        [(2.5, 2.0)],
+                        "E3b 不符读数须同时带回写盘值与实测值，缺一即无法复核")
+        counts, downgraded, problems = cr.anchor_census(_html(_block(meta=False)))
+        tc.assert_equal(counts, {"未物化": 1}, "E4 未物化档位的旧块不得读成 char")
+        tc.assert_equal(len(downgraded), 1, "E4b 未物化计入降档榜")
+        tc.assert_equal(problems, [], "E4c 旧块形制本身可解析，不得混进异常")
+        tc.assert_equal(cr.anchor_census(_html(_block()))[0], {"char": 1},
+                        "E4d 新块档位写盘后可原样读回（同区物化，不需外部台账）")
+        tc.assert_equal(cr.anchor_census("<div>x</div>")[0], {},
+                        "E4e 无块时普查出空表，不得凭空补一档")
+        lines = cr.format_anchor_census_lines(_html(_block(0.0, anchor="sentence")))
+        tc.assert_true(any("档位普查 1 条" in x and "sentence 1" in x for x in lines)
+                       and any("降档 s1「词」" in x for x in lines),
+                       f"E5 普查行与逐条降档点名：{lines}")
+        tc.assert_equal(cr.format_anchor_census_lines("<div>x</div>"), [],
+                        "E5b 无块不产行（印空表冒充已测即 A06 同族）")
+        parsed = cr.parse_cue_map(_html(
+            "/* CUE-MAP-START */\nvar C = {\n  \"s1:词\" = 2.0,\n  \"s1\" : 3.0,\n};\n/* CUE-MAP-END */"))
+        tc.assert_equal(parsed["entries"], {}, "E6a 读不懂的行不得静默丢")
+        tc.assert_equal(len(parsed["problems"]), 2,
+                        f"E6b 形制异常与键异常各自点名：{parsed['problems']}")
+        facts, why = _facts('/* CUE-MAP-START */\nvar C = {\n  "s1" : 3.0,\n};\n/* CUE-MAP-END */',
+                            _MANIFEST_OK)
+        tc.assert_true(facts is None and "解析异常" in why,
+                       f"E6c 块解析异常以归因带回而非按无缺陷放行：{why}")
+        facts, why = _facts(_block(), None)
+        tc.assert_true(facts is None and "不在位" in why,
+                       f"E7 对齐记录不在位即取数断链：{why}")
+        facts, why = _facts(_block(), {"scenes": []})
+        tc.assert_true(facts is None and "没有场景条目" in why, f"E7b 空记录点名：{why}")
+        with tempfile.TemporaryDirectory() as td4:
+            bad = Path(td4) / "_timeline_manifest.json"
+            bad.write_text("{broken", encoding="utf-8")
+            facts, why = ip.load_cue_anchor_facts(_html(_block()), bad)
+            _why4 = (why or "").replace(str(td4), "<TMP>").replace(Path(td4).name, "<TMP>")
+            tc.assert_true(facts is None and "不可解析" in why,
+                           f"E7c 记录不可解析 fail-closed 而非按零缺陷：{_why4}")
+        facts, why = _facts(_block(), {"scenes": [dict(_MANIFEST_OK["scenes"][0],
+                                                        scene_id="s9")]})
+        tc.assert_true(facts is not None, f"E8 单场查不到不使整体取数失败：{why}")
+        tc.assert_equal(facts["scene_missing"], ["s1:词"], "E8b 该场无条目须逐条点名")
+        facts, _ = _facts(_block().replace('"s1:词"', '"s1:别"'), _MANIFEST_OK)
+        tc.assert_equal([x["status"] for x in facts["recheck_not_pass"]], ["FAIL"],
+                        "E9 块里有键、记录里却解析不出＝重放状态非 PASS 须点名")
+        clean, _ = _facts(_block(), _MANIFEST_OK)
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(good, rules)[0], gs.PASS,
+                        "E10 调用方未接本腿（anchor_facts=None）时沿用既有裁定，不误伤外部调用")
+        status, lines, findings, meta = ip.adjudicate_cue_reveal_sync(
+            good, rules, anchor_facts=clean)
+        tc.assert_equal(status, gs.PASS, f"E10b 逐条闭环仍判 PASS：{lines}")
+        tc.assert_equal(meta.get("anchor_replay", {}).get("entries"), 1, "E10c 闭环计数进留痕")
+        tc.assert_equal(meta.get("anchor_replay", {}).get("value_mismatch"), 0,
+                        "E10d 缺口计数同为 0")
+        tc.assert_true("档位重放" in lines[1], f"E10e 通过文案带重放计数，读数可事后复核：{lines}")
+        drifted, _ = _facts(_block(2.5), _MANIFEST_OK)
+        status, lines, findings, meta = ip.adjudicate_cue_reveal_sync(
+            good, rules, anchor_facts=drifted)
+        tc.assert_equal(status, gs.UNTESTED,
+                        f"E11 取样两帧全过但写盘值≠对齐重放值，不得判 PASS：{lines}")
+        tc.assert_true(any(f.get("reason") == "anchor_replay_divergence" for f in findings),
+                       "E11b 独立归因")
+        tc.assert_equal(meta.get("anchor_replay", {}).get("value_mismatch"), 1,
+                        "E11c 不符计数进留痕")
+        status, lines, findings, _meta = ip.adjudicate_cue_reveal_sync(
+            good, rules, anchor_facts={"unavailable": "对齐记录不在位（/dev/null）"})
+        tc.assert_equal(status, gs.UNTESTED, "E12 第二数取不回不得读成无缺陷")
+        tc.assert_true(any(f.get("reason") == "anchor_facts_unavailable" for f in findings),
+                        "E12b 取数断链独立归因，不与值不符混桶")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(early, rules, anchor_facts=drifted)[0],
+                        gs.FAIL, "E13 已测 FAIL 优先于第二数缺口")
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(untested, rules, anchor_facts=drifted)[0],
+                        gs.UNTESTED, "E14 上游未测分支不经本腿，判定顺序未被改写")
+        no_note, _ = _facts(_block(meta=False), _MANIFEST_OK)
+        tc.assert_equal(ip.adjudicate_cue_reveal_sync(good, rules, anchor_facts=no_note)[0],
+                        gs.PASS,
+                        "E15 旧块缺档位注不阻断裁定（值与重放逐位相符即真），只进普查")
+
+        all_rules = {
+            "text_fit": {"min_chars_per_line": 6, "min_lines": 2, "min_chars": 6},
+            "bar_overflow": {"tolerance_px": 2},
+            "box_overlap": {"min_overlap_px": 24, "min_covered_glyphs": 1, "min_marks": 1},
+            "cue_reveal_sync": rules,
+        }
+
+        def _drive(cue_obj, extra=(), fail_cue_record=False, html_has_cue=True,
+                   static_cues=None, block=True, block_t=2.0, with_manifest=True):
+            """`block=False` 不写 CUE-MAP 定界块；`with_manifest=False` 不落对齐记录。
+
+            块一律由 `cr.format_cue_map` 生成（写盘器唯一生成点），夹具不自造形制——
+            自造即"用例通过但真实块读不出"的第二份判据（A06 同族）。
+            """
+            with tempfile.TemporaryDirectory() as td2:
+                tmp = Path(td2)
+                html_dir = tmp / "proj"
+                html_dir.mkdir()
+                html = html_dir / "index.html"
+                cue_attr = ' data-cue-at="词"' if html_has_cue else ''
+                if static_cues is not None:
+                    cue_attr = ''
+                    cue_children = ''.join(
+                        f'<span data-cue-at="{cue}">x</span>' for cue in static_cues)
+                else:
+                    cue_children = 'x'
+                html.write_text('<div id="root" data-width="1080" data-height="1920" '
+                                'data-duration="10"><div data-scene-id="s1"'
+                                f'{cue_attr}>{cue_children}</div></div>'
+                                '<script>var T={s1:0};var C={"s1:词":2};'
+                                + (_block(block_t) if block else '') + '</script>',
+                                encoding="utf-8")
+                work_dir = tmp / "过程产物" / "临时产物" / "cue_reveal_case"
+                work_dir.mkdir(parents=True, exist_ok=True)
+                if with_manifest:
+                    (work_dir / "_timeline_manifest.json").write_text(
+                        json.dumps(_MANIFEST_OK, ensure_ascii=False), encoding="utf-8")
+                cfg = tmp / "cfg.json"
+                cfg.write_text(json.dumps({
+                    "cover_duration": 0, "video_duration": 10,
+                    "scenes": [{"scene_id": "s1", "start": 0.0, "end": 10.0}],
+                    "paths": {"temp_subdir": "cue_reveal_case"},
+                }, ensure_ascii=False), encoding="utf-8")
+                quality = tmp / "quality"
+                quality.mkdir()
+                (quality / "video_quality_rules.json").write_text(
+                    json.dumps(all_rules, ensure_ascii=False), encoding="utf-8")
+                (tmp / "程序文件" / "脚本").mkdir(parents=True)
+                (tmp / "程序文件" / "脚本" / "preview_capture.js").write_text(
+                    "// stub", encoding="utf-8")
+                manifest = {
+                    "scenes": [{"sceneId": 1, "frame": "start", "time": 3.0,
+                                "file": "scene_1_start.png"}],
+                    "composition_size": {"width": 1080, "height": 1920,
+                                         "source": "data-width/data-height", "valid": True},
+                    "timeline_driver": {"status": "ok", "via": "tl"},
+                    "missing_assets": [],
+                    "text_fit": {"time_src": "S-block", "samples": 2, "measured_nodes": 1,
+                                 "nodes": [{"key": "x", "lines": 2, "chars": 8, "cpl": 4,
+                                            "capacity": 8, "box_w": 100, "font_px": 20, "at": 3}]},
+                    "bar_overflow": {"time_src": "S-block", "samples": 2, "measured_nodes": 1,
+                                     "nodes": [{"key": "x", "overflow_px": -1, "content_top": 100,
+                                                "union_top": 101, "box_h": 50, "at": 3}]},
+                    "box_overlap": {"time_src": "S-block", "samples": 2, "scenes_seen": 1,
+                                    "distinct_pairs": 0, "pairs": []},
+                    "cue_reveal_sync": cue_obj,
+                }
+                cmds = []
+
+                def fake_run(cmd, *a, **k):
+                    cmds.append(list(cmd))
+                    cd = Path(cmd[4])
+                    cd.mkdir(parents=True, exist_ok=True)
+                    Image.new("RGB", (40, 40), (0, 0, 0)).save(cd / "scene_1_start.png")
+                    (cd / "capture_manifest.json").write_text(
+                        json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                saved = (ip.ROOT, ip.PREVIEW_TEMP, ip.QUALITY_DIR, ip.subprocess.run)
+                saved_safety = ip.check_preview_safety
+                saved_cue_writer = ip.write_cue_reveal_sync_record
+                saved_argv = list(sys.argv)
+                buf, ebuf = io.StringIO(), io.StringIO()
+                try:
+                    ip.ROOT = tmp
+                    ip.PREVIEW_TEMP = tmp / "chrome_preview"
+                    ip.QUALITY_DIR = quality
+                    ip.subprocess.run = fake_run
+                    ip.check_preview_safety = lambda *a, **k: []
+                    if fail_cue_record:
+                        def fail_writer(*a, **k):
+                            raise OSError("disk full")
+                        ip.write_cue_reveal_sync_record = fail_writer
+                    sys.argv = ["instant_preview.py", "--html", str(html), "--config", str(cfg),
+                                "--chrome", sys.executable] + list(extra)
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(ebuf):
+                        rc = ip.main()
+                finally:
+                    sys.argv = saved_argv
+                    (ip.ROOT, ip.PREVIEW_TEMP, ip.QUALITY_DIR, ip.subprocess.run) = saved
+                    ip.check_preview_safety = saved_safety
+                    ip.write_cue_reveal_sync_record = saved_cue_writer
+                record_path = (tmp / "过程产物" / "临时产物" / "cue_reveal_case"
+                               / ip.CUE_REVEAL_RECORD_NAME)
+                record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists() else None
+                _root_c = str(Path(__file__).resolve().parents[2])
+
+                def _clean_rec(o):
+                    if isinstance(o, dict):
+                        return {k: _clean_rec(v) for k, v in o.items()}
+                    if isinstance(o, list):
+                        return [_clean_rec(v) for v in o]
+                    if isinstance(o, str):
+                        return (o.replace(str(tmp), "<TMP>").replace(tmp.name, "<TMP>")
+                                .replace(_root_c, "<ROOT>"))
+                    return o
+                if isinstance(record, dict):
+                    record = _clean_rec(record)
+                    if "at" in record:
+                        record["at"] = "<TS>"
+                out_msg = __import__("re").sub(r"run_\d+_[A-Za-z0-9_]+", "run_<RAND>",
+                                  (buf.getvalue() + ebuf.getvalue()).replace(
+                                      str(tmp), "<TMP>").replace(tmp.name, "<TMP>")
+                                  .replace(str(Path(__file__).resolve().parents[2]), "<ROOT>"))
+                cmds_msg = [[__import__("re").sub(r"run_\d+_[A-Za-z0-9_]+", "run_<RAND>",
+                                     x.replace(str(tmp), "<TMP>").replace(tmp.name, "<TMP>")
+                                     .replace(str(Path(__file__).resolve().parents[2]), "<ROOT>"))
+                             for x in c] for c in cmds]
+                return rc, out_msg, cmds_msg, record
+
+        rc, out, cmds, record = _drive(good)
+        tc.assert_equal(rc, 0, f"C1 同步件退出码 0：{rc}\n{out[-400:]}")
+        tc.assert_equal((record or {}).get("status"), gs.PASS, "C2 通过路径写留痕")
+        tc.assert_true("--cue-pre-seconds=0.15" in " ".join(cmds[-1])
+                       and "--cue-visible-opacity=0.05" in " ".join(cmds[-1]),
+                       "C3 阈值下传取数侧")
+        rc, out, cmds, record = _drive(early)
+        tc.assert_equal(rc, 2, f"C4 提前露出退出码 2：{rc}\n{out[-400:]}")
+        tc.assert_equal((record or {}).get("status"), gs.FAIL, "C5 失败留痕")
+        rc, out, cmds, record = _drive(untested)
+        tc.assert_equal(rc, 3, f"C6 未测默认阻断：{rc}\n{out[-400:]}")
+        rc, out, cmds, record = _drive(untested, ["--accept-cue-reveal-untested"])
+        tc.assert_equal(rc, 0, "C7 显式放行未测")
+        tc.assert_equal((record or {}).get("decision"), "accepted_untested", "C8 放行留痕")
+        rc, out, cmds, record = _drive(early, ["--accept-cue-reveal-untested"])
+        tc.assert_equal(rc, 2, "C9 放行开关不覆盖已测 FAIL")
+        rc, out, cmds, record = _drive(
+            untested, ["--accept-cue-reveal-untested"], fail_cue_record=True)
+        tc.assert_equal(rc, 3, "C10 显式放行但留痕写盘失败仍须阻断")
+        tc.assert_true("留痕写入失败" in out and "没有留痕不得放行" in out,
+                       "C10b 留痕失败点名且不得读成已放行")
+        rc, out, cmds, record = _drive(na, ["--accept-cue-reveal-untested"])
+        tc.assert_equal(rc, 2, f"C11 静态 HTML 有声明但取数段报 0 条时不得判 N/A 放行：{rc}\n{out[-1200:]}\n{record}")
+        tc.assert_true("静态 HTML 声明 1 条" in out
+                       and any(f.get("reason") == "declaration_count_mismatch"
+                               for f in (record or {}).get("findings", [])),
+                       "C11b 声明数不一致点名并留痕")
+        rc, out, cmds, record = _drive(good, html_has_cue=False)
+        tc.assert_equal(rc, 2, "C12 静态 HTML 无声明但取数段报 1 条时同样不得放行")
+        rc, out, cmds, record = _drive(
+            {"status_hint": "measure_failed", "declarations": 0, "nodes": [],
+             "has_cue_map": True, "has_timeline": True, "time_src": "S-block"})
+        tc.assert_equal(rc, 3, "C13 取数异常不得被改判成声明数失配 FAIL")
+        rc, out, cmds, record = _drive(
+            {"status_hint": "thresholds_not_passed", "declarations": 0, "nodes": [],
+             "has_cue_map": True, "has_timeline": True, "time_src": "S-block"})
+        tc.assert_equal(rc, 3, "C14 阈值未下传同样保持 UNTESTED，不得冒充声明数失配")
+        rc, out, cmds, record = _drive(
+            {**good, "keys": ["s1:别"], "nodes": [
+                _node("PASS", cue="别", key="s1:别")]})
+        tc.assert_equal(rc, 2, "C15 同条数不同 CUE 身份不得放行")
+        tc.assert_true(any(f.get("reason") == "declaration_identity_mismatch"
+                           for f in (record or {}).get("findings", [])),
+                       "C15b 身份失配独立归因并留痕")
+        rc, out, cmds, record = _drive(
+            {k: v for k, v in good.items() if k != "keys"})
+        tc.assert_equal(rc, 3, "C16 身份列表缺失不得洗成通过")
+        tc.assert_true(any(f.get("reason") == "declaration_identity_unreadable"
+                           for f in (record or {}).get("findings", [])),
+                       "C16b 身份不可读独立归因并留痕")
+        rc, out, cmds, record = _drive(
+            {"declarations": 3, "keys": ["s1:词", "s1:别", "s1:别"],
+             "has_cue_map": True, "has_timeline": True, "time_src": "T-block",
+             "nodes": [_node("PASS"), _node("PASS", cue="别", key="s1:别"),
+                       _node("PASS", cue="别", key="s1:别")]},
+            static_cues=["词", "词", "别"])
+        tc.assert_equal(rc, 2, "C17 同条数同集合但重数不同仍须判身份失配")
+        tc.assert_true(any(f.get("reason") == "declaration_identity_mismatch"
+                           for f in (record or {}).get("findings", [])),
+                       "C17b 多重集而非集合口径留痕")
+        rc, out, cmds, record = _drive(good)
+        tc.assert_equal(rc, 0, f"C18 块值与对齐记录逐位相符时退出码 0：{rc}\n{out[-400:]}")
+        tc.assert_equal((record or {}).get("anchor_replay", {}).get("entries"), 1,
+                        "C18b 独立第二数的闭环计数进裁定文件（PASS 轮也得自证比对过）")
+        tc.assert_equal((record or {}).get("anchor_replay", {}).get("value_mismatch"), 0,
+                        "C18c 缺口计数同为 0，不得以缺键冒充已比对")
+        rc, out, cmds, record = _drive(good, block_t=2.5)
+        tc.assert_equal(rc, 3, f"C19 写盘值≠对齐重放值时默认阻断：{rc}\n{out[-500:]}")
+        tc.assert_true(any(f.get("reason") == "anchor_replay_divergence"
+                           for f in (record or {}).get("findings", [])),
+                       "C19b 值不符独立归因进留痕，不得只剩一行读数")
+        rc, out, cmds, record = _drive(good, ["--accept-cue-reveal-untested"], block_t=2.5)
+        tc.assert_equal(rc, 0, "C20 显式放行可过，但缺口必须留痕")
+        tc.assert_equal((record or {}).get("decision"), "accepted_untested", "C20b 放行留痕")
+        tc.assert_equal((record or {}).get("anchor_replay", {}).get("value_mismatch"), 1,
+                        "C20c 放行轮留痕自证放掉的是哪一类缺口")
+        rc, out, cmds, record = _drive(good, block=False)
+        tc.assert_equal(rc, 3, f"C21 运行期 var C 在场而写盘块缺失时不得判已测：{rc}")
+        tc.assert_true(any(f.get("reason") == "anchor_facts_unavailable"
+                           for f in (record or {}).get("findings", [])),
+                       "C21b 块缺失归因点名")
+        rc, out, cmds, record = _drive(good, with_manifest=False)
+        tc.assert_equal(rc, 3, "C22 对齐记录不在位即取数断链，默认阻断")
+        tc.assert_true("不在位" in out, f"C22b 断链点名到路径级：{out[-300:]}")
+
+        js = (script_dir / "preview_capture.js").read_text(encoding="utf-8")
+        tc.assert_true("async function measureCueRevealSync" in js
+                       and "visible_before_cue" in js and "cue_key_missing" in js,
+                       "D1 JS 取数面含三类核心形态")
+        tc.assert_true("manifest.cue_reveal_sync = cueSync;" in js
+                       and "measureCueRevealSync, computeSampleState" in js,
+                       "D2 取数器接入 manifest 且对外导出")
+        cue_body = js[js.index("async function measureCueRevealSync"):js.index("async function main()")]
+        tc.assert_true("document.querySelector('[data-composition-id]')" in cue_body
+                       and "document.getElementById('root')" not in cue_body,
+                       "D2b 主时间轴根按渲染器 composition 身份定位，不依赖固定 id")
+        main_src = inspect.getsource(ip.main)
+        tc.assert_true("--cue-pre-seconds=" in main_src and "--cue-post-seconds=" in main_src
+                       and "--cue-visible-opacity=" in main_src,
+                       "D3 Python 主链下传三项阈值")
+        import pipeline_runner as pr
+        tc.assert_true("accept_cue_reveal_untested" in inspect.signature(pr.PipelineRunner.__init__).parameters,
+                       "D4 生产流水线构造入口接受 CUE 未测放行开关")
+        tc.assert_true("--accept-cue-reveal-untested" in inspect.getsource(pr.PipelineRunner.step_preview),
+                       "D5 step_preview 把显式放行开关下传给 instant_preview")
+        # D7-D11：接线面守卫（2026-12-04 复盘 P1）。B/C/E 组证的是判据本身能失败，
+        # 本组证的是判据**在生效路径上**——生产链没调用即整条腿为零贡献（A06 同族）。
+        tc.assert_true("load_cue_anchor_facts(" in main_src
+                       and "anchor_facts=cue_anchor_facts" in main_src,
+                       "D7 预览主链调用独立第二数并把事实传进裁定")
+        tc.assert_true('"_timeline_manifest.json"' in main_src,
+                       "D8 取数路径写在主链里，与登记面同名同路径（不是另一处的猜测值）")
+        pr_inputs = inspect.getsource(pr.PipelineRunner._step_inputs)
+        tc.assert_true('"timeline_manifest"' in pr_inputs
+                       and "_timeline_manifest.json" in pr_inputs,
+                       "D9 preview 步把对齐记录登记进指纹输入面：换对齐即重跑预览")
+        facts_src = inspect.getsource(ip.load_cue_anchor_facts)
+        tc.assert_true("cr.parse_cue_map(" in facts_src and "cr.lookup_scene(" in facts_src
+                       and "cr.resolve_cue(" in facts_src,
+                       "D10 取数全程走 cue_resolve 公开函数，本模块不复制第二份判据")
+        tc.assert_true("open(" not in facts_src and "re.compile" not in facts_src
+                       and "json.loads" not in facts_src,
+                       "D10b 取数面不开文件、不自拼正则（第二份读取器即第二套真相）")
+        import adjust_timeline as at
+        _block_src = inspect.getsource(at.resolve_cue_block)
+        tc.assert_true("resolve_and_apply_with_report(" in _block_src
+                       and "for line in census_lines:" in _block_src
+                       and "print(line)" in _block_src,
+                       "D11 档位普查由同源解析报告接进 timeline 写盘路径（非写回 HTML、非仅日志字样）")
+
+        import shutil as _shutil152
+        import subprocess as _sub152
+        node = _shutil152.which("node")
+        tc.assert_true(node is not None, "D6 Node 在位（CUE 取数器行为夹具前提）")
+        if node is not None:
+            harness = r"""
+const vm = require('vm');
+const Module = require('module');
+const originalLoad = Module._load;
+Module._load = function(request, parent, isMain) {
+    if (request === 'puppeteer-core') return {};
+    return originalLoad.apply(this, arguments);
+};
+const { measureCueRevealSync } = require(process.argv[1]);
+async function runCase(spec) {
+    let now = 0;
+    const tl = { pause() {}, seek(t) { now = Number(t) || 0; }, duration() { return 20; } };
+    const staleTl = { pause() {}, seek() {}, duration() { return 20; } };
+    const el = {
+        id: 'x', tagName: 'DIV',
+        parentElement: spec.ancestorHidden ? { tagName: 'DIV', parentElement: null } : null,
+        getAttribute(name) { return name === 'data-cue-at' ? (spec.cueAttr || '词') : null; },
+        closest() { return { getAttribute() { return spec.sid || 's1'; } }; },
+        getBoundingClientRect() {
+            if (spec.rectAt) return spec.rectAt(now);
+            const width = spec.areaAt ? spec.areaAt(now) : 100;
+            return { left: 0, right: width, top: 0, bottom: 1, width, height: 1 };
+        },
+    };
+    const names = spec.registryNames || (spec.registryName ? [spec.registryName] : []);
+    const win = {
+        T: spec.T, S: spec.S, C: spec.C, __cueRevealMap: spec.AliasC,
+        __timelines: names.length ? Object.fromEntries(names.map(k => [k, tl])) : undefined,
+        innerWidth: 1920, innerHeight: 1080,
+        gsap: { ticker: { tick() {} } },
+    };
+    if (spec.staleTl) win.tl = staleTl;
+    else if (spec.tl !== false) win.tl = tl;
+    const page = {
+        evaluate: async (fn, arg) => vm.runInNewContext(
+            '(' + fn.toString() + ')(' + JSON.stringify(arg) + ')',
+            {
+                window: win,
+                gsap: win.gsap,
+                document: {
+                    documentElement: { clientWidth: 1920, clientHeight: 1080 },
+                    querySelectorAll() { return [el]; },
+                    getElementById() { return null; },
+                    querySelector(selector) {
+                        if (selector !== '[data-composition-id]' || spec.noRoot) return null;
+                        return { getAttribute(name) {
+                            if (name === 'data-composition-id') return spec.rootId || null;
+                            if (name === 'data-duration') {
+                                return spec.rootDuration === undefined ? '20' : spec.rootDuration;
+                            }
+                            return null;
+                        } };
+                    },
+                },
+                getComputedStyle(n) {
+                    const hiddenAncestor = spec.ancestorHidden && n !== el;
+                    return { opacity: String(spec.opacityAt ? spec.opacityAt(now) : 1),
+                             visibility: hiddenAncestor ? 'hidden'
+                                 : ((spec.cssVisibleAt ? spec.cssVisibleAt(now) : true)
+                                     ? 'visible' : 'hidden'),
+                             display: spec.displayNone ? 'none' : 'block' };
+                },
+            }),
+    };
+    return await measureCueRevealSync(page, {
+        preSeconds: 0.15, postSeconds: 0.35, visibleOpacityMin: 0.05,
+        fallbackWindows: spec.fallbackWindows || [],
+    });
+}
+(async () => {
+    const out = {
+        scale: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                              areaAt: t => t < 2 ? 0 : 100}),
+        post_zero: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                                  areaAt: t => t < 2 ? 100 : 0}),
+        trim: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                             cueAttr: '  词  ', areaAt: t => t < 2 ? 0 : 100}),
+        s_first: await runCase({C: {'s1:词': 2}, T: {s1: 0},
+                                S: [{scene_id: 1, start: 5, end: 15}],
+                                areaAt: t => t < 7 ? 0 : 100}),
+        registry: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                                 tl: false, registryName: 'custom', areaAt: t => t < 2 ? 0 : 100}),
+        registry_first: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                                       tl: false, registryNames: ['first', 'second'],
+                                       areaAt: t => t < 2 ? 0 : 100}),
+        registry_multi_global: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                                             registryNames: ['first', 'second'],
+                                             areaAt: t => t < 2 ? 0 : 100}),
+        root_registry: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                                      rootId: 'main', tl: false,
+                                      registryNames: ['decorative', 'main'],
+                                      areaAt: t => t < 2 ? 0 : 100}),
+        root_missing_registry: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                                             rootId: 'main', tl: false,
+                                             registryNames: ['decorative'],
+                                             areaAt: t => t < 2 ? 0 : 100}),
+        duration_fallback: await runCase({C: {'s1:词': 2}, T: {s1: 0}, rootDuration: null,
+                                         areaAt: t => t < 2 ? 0 : 100}),
+        registry_over_tl: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                                         staleTl: true, registryName: 'main',
+                                         areaAt: t => t < 2 ? 0 : 100}),
+        no_map_no_tl: await runCase({S: [{scene_id: 1, start: 0, end: 10}], tl: false}),
+        missing_key_no_time: await runCase({C: {}, tl: true}),
+        missing_key_no_tl: await runCase({C: {}, tl: false, S: [{scene_id: 1, start: 0, end: 10}]}),
+        valid_key_no_tl: await runCase({C: {'s1:词': 2}, tl: false, S: [{scene_id: 1, start: 0, end: 10}]}),
+        at_start: await runCase({C: {'s1:词': 0}, S: [{scene_id: 1, start: 0, end: 10}]}),
+        scene_start: await runCase({C: {'s1:词': 0}, S: [{scene_id: 1, start: 5, end: 15}]}),
+        near_start: await runCase({C: {'s1:词': 0.1}, S: [{scene_id: 1, start: 5, end: 15}]}),
+        near_end: await runCase({C: {'s1:词': 9.9}, S: [{scene_id: 1, start: 0, end: 10}]}),
+        opacity_edge: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                                    areaAt: t => t < 2 ? 100 : 100,
+                                    opacityAt: t => t < 2 ? 0.04996 : 1}),
+        visibility_override: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                                           ancestorHidden: true, areaAt: t => t < 2 ? 0 : 100}),
+        offscreen: await runCase({C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+                                  rectAt: t => t < 2
+                                      ? {left: -200, right: -100, top: 0, bottom: 1, width: 100, height: 1}
+                                      : {left: 0, right: 100, top: 0, bottom: 1, width: 100, height: 1}}),
+        mixed: await runCase({C: {'s1:词': 2}, T: {s1: 0},
+                              S: [{scene_id: 2, start: 5, end: 15}],
+                              areaAt: t => t < 2 ? 0 : 100}),
+        config: await runCase({C: {'s1:词': 2},
+                               fallbackWindows: [{scene_id: 's1', start: 3, end: 10}],
+                               areaAt: t => t < 5 ? 0 : 100}),
+        module_alias: await runCase({AliasC: {'s1:词': 2},
+                                     S: [{scene_id: 1, start: 0, end: 10}],
+                                     areaAt: t => t < 2 ? 0 : 100}),
+        display_none: await runCase({C: {'s1:词': 2},
+                                     S: [{scene_id: 1, start: 0, end: 10}],
+                                     displayNone: true, areaAt: () => 0}),
+    };
+    process.stdout.write(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+            proc = _sub152.run([node, "-e", harness, str(script_dir / "preview_capture.js")],
+                               capture_output=True, text=True, encoding="utf-8", timeout=30)
+            tc.assert_equal(proc.returncode, 0, f"D6a JS 行为夹具可运行：{proc.stderr[-500:]}")
+            if proc.returncode == 0:
+                got = json.loads(proc.stdout)
+                tc.assert_equal(got["scale"]["nodes"][0]["status"], "PASS",
+                               "D6b scale(0)→scale(1) 的合法揭示不得因前帧零面积假红")
+                tc.assert_equal(got["post_zero"]["nodes"][0]["status"], "FAIL",
+                               "D6c 后帧零面积不得判可见")
+                tc.assert_equal(got["trim"]["nodes"][0]["status"], "PASS",
+                               "D6d data-cue-at 空白按写入侧同口径 trim")
+                tc.assert_equal(got["s_first"]["time_src"], "S-block",
+                               "D6e 场界优先消费 S-block 权威源")
+                tc.assert_equal(got["s_first"]["nodes"][0].get("cue_at"), 7.0,
+                               "D6f S/T 漂移时 CUE 绝对时刻随 S-block")
+                tc.assert_equal((got["registry"].get("nodes") or [{}])[0].get("status"), "PASS",
+                               "D6g 注册表另命名时回退唯一条目")
+                tc.assert_equal(got["registry_first"].get("status_hint"), "timeline_unavailable",
+                               "D6h 多键注册表无根身份时不得按插入序猜主时间轴")
+                tc.assert_equal((got["registry_multi_global"]["nodes"] or [{}])[0].get("status"), "PASS",
+                               "D6h2 多键注册表无根身份时可回退显式全局 tl")
+                tc.assert_equal(got["root_registry"].get("timeline_key"), "main",
+                               "D6h3 以 data-composition-id 选主时间轴，不依赖 id=root")
+                tc.assert_equal((got["root_registry"]["nodes"] or [{}])[0].get("status"), "PASS",
+                               "D6h4 根注册身份命中时装饰时间轴不得参与取数")
+                tc.assert_equal(got["root_missing_registry"].get("status_hint"), "timeline_unavailable",
+                               "D6h5 根身份在注册表缺失时不得改猜其它时间轴")
+                tc.assert_equal(got["duration_fallback"]["nodes"][0]["status"], "PASS",
+                               "D6h6 无根时长声明时末场边界回退所选时间轴时长")
+                tc.assert_equal(got["duration_fallback"]["keys"], ["s1:词"],
+                               "D6h7 取数段回传完整声明身份供 Python 多重集对撞")
+                tc.assert_equal(got["registry_over_tl"]["nodes"][0]["status"], "PASS",
+                               "D6i 注册表主时间轴优先于可能失效的全局 tl")
+                tc.assert_equal(got["no_map_no_tl"].get("fatal"), "cue_map_unavailable",
+                               "D6j 时间轴与 CUE-MAP 同缺时先报确定性缺 map")
+                tc.assert_equal(got["missing_key_no_time"]["nodes"][0]["status"], "FAIL",
+                               "D6k 无时间源但 CUE-MAP 缺键仍须确定性 FAIL")
+                tc.assert_equal((got["missing_key_no_tl"].get("nodes") or [{}])[0].get("status"), "FAIL",
+                               "D6s 无时间轴且缺键时不得降成可放行 UNTESTED")
+                tc.assert_equal(got["valid_key_no_tl"].get("status_hint"), "timeline_unavailable",
+                               "D6t 无时间轴但键齐全时才判 UNTESTED")
+                tc.assert_equal(got["near_start"]["nodes"][0]["status"], "UNTESTED",
+                               "D6u CUE 距场首不足完整前窗时不得越场取样")
+                tc.assert_equal(got["near_start"]["nodes"][0]["reason"], "insufficient_pre_window",
+                               "D6u2 前窗不足给出独立归因")
+                tc.assert_equal(got["near_end"]["nodes"][0]["status"], "UNTESTED",
+                               "D6v CUE 距场尾不足完整后窗时不得截断后窗强行裁定")
+                tc.assert_equal(got["near_end"]["nodes"][0]["reason"], "insufficient_post_window",
+                               "D6v2 后窗不足给出独立归因")
+                tc.assert_equal(got["opacity_edge"]["nodes"][0]["status"], "PASS",
+                               "D6w 不透明度不得先舍入再判可见，0.04996 仍低于 0.05")
+                edge_cue = {"declarations": 1, "keys": got["opacity_edge"]["keys"],
+                            "has_cue_map": True, "has_timeline": True,
+                            "time_src": "S-block", "nodes": [got["opacity_edge"]["nodes"][0]]}
+                tc.assert_equal(ip.adjudicate_cue_reveal_sync(edge_cue, rules)[0], gs.PASS,
+                               "D6w2 Python 重算与 JS 原始读数同判，不得因序列化舍入降未测")
+                tc.assert_equal(got["visibility_override"]["nodes"][0]["status"], "PASS",
+                               "D6x 子元素 visibility:visible 可覆盖祖先 hidden，不得假红")
+                tc.assert_equal(got["at_start"]["nodes"][0]["status"], "UNTESTED",
+                               "D6l 场首 CUE 无前帧时不得假红")
+                tc.assert_equal(got["scene_start"]["nodes"][0]["status"], "UNTESTED",
+                               "D6m 非零起点的场首 CUE 同样不得越场窗取样")
+                tc.assert_equal(got["scene_start"]["nodes"][0]["reason"], "cue_at_scene_start",
+                               "D6m2 场首 CUE 必须归因到场首而非前窗不足")
+                tc.assert_equal(got["offscreen"]["nodes"][0]["status"], "PASS",
+                               "D6n 场前画布外元素不计为可见")
+                tc.assert_equal(got["mixed"]["time_src"], "T-block",
+                               "D6o 单一来源不能覆盖全部场景时整体回退下一来源，不逐节点混用")
+                tc.assert_equal(got["mixed"]["nodes"][0]["time_src"], "T-block",
+                               "D6p 节点时刻源与顶层单一来源一致")
+                tc.assert_equal(got["config"]["nodes"][0]["cue_at"], 5.0,
+                               "D6q 无 S/T 时回退 config 场景窗")
+                tc.assert_equal((got["module_alias"].get("nodes") or [{}])[0].get("status"), "PASS",
+                               "D6y module CUE-MAP 通过中性别名被 preview 读取，不得假 FAIL")
+                tc.assert_equal(got["display_none"]["nodes"][0]["status"], "FAIL",
+                               "D6z display:none 是确定性不可见，不得降成可放行 UNTESTED")
+                tc.assert_equal(got["display_none"]["nodes"][0]["reason"], "not_visible_at_cue",
+                               "D6z2 display:none 归因为 CUE 时不可见")
+        js = (script_dir / "preview_capture.js").read_text(encoding="utf-8")
+        tc.assert_true("start: Number(s.start) + coverDuration" in js
+                       and "end: Number(s.end) + coverDuration" in js,
+                       "D6r config 回退场景窗叠加封面偏移后才交给 CUE 取数")
+
+        tc.mark_passed()
+    except Exception as e:
+        import traceback
+        tc.mark_failed("cue reveal sync gate error: " + str(e) + "\n" + traceback.format_exc())
     return tc
 
 
@@ -21288,6 +23254,517 @@ sys.exit(0 if status == "passed" else 1)
     return tc
 
 
+def test_isolation_sandbox_manifest_derives_from_readset() -> RegressionTestCase:
+    """用例153：隔离副本清单由该用例实际读集派生（2026-12-07 A1 生命周期批）。
+
+    存在理由：12-06 一轮变异首跑 `0/1` 并非生产负例——副本缺
+    `程序文件/配置/config_dev/publish_redact_terms.json`，用例以 FileNotFoundError 收场，
+    白烧一轮。根因与审核 A06 同族：**人工挑选的路径 ≠ 真实读取的路径**。本批把清单来源
+    换成"跑一趟、记下该用例读过的路径"，并把"存在性探测不发 audit 事件"（3.14 实测）
+    这一结构性缺口用两条腿补住：祖先链同目录闭包 + 源面断言序列同形。
+
+    A 清单派生层：read / declared / closure 三档归因互不覆盖；失败尝试不造件；
+      排除前缀只点名不复制；缓存件不算依赖；caps 超限目录与隐藏名不闭包且点名。
+    B 取数记录器：trace_prefix 与 bootstrap 成对；清轮只清本前缀；记录器可安装。
+    C 两趟流程真跑（合成 mini 仓 + 假 runner）：源面全绿 → 副本断言序列同形判 PASS；
+      闭包关掉后存在性缺件**只能**由断言序列显形（缺件读数仍为 0，即判据四的存在理由）；
+      基线不干净判 UNTESTED；副本趟零取数事件判 UNTESTED（空读数不是空通过）；
+      未触及件按 via 分档，read 件未触及为 0。
+    C27 本用例取证三件套的在位判定须经真实打开（判据住引擎隔离副本段，本处只留腿名）。
+    D 判据文案单源（判据全文住引擎，文档只留指针）。
+    """
+    tc = RegressionTestCase(
+        "isolation_sandbox_manifest_derives_from_readset",
+        "隔离副本清单三档归因、祖先链闭包、断言序列同形对照、清轮与基线不干净或副本零取数判未测"
+    )
+    try:
+        import importlib
+        import json
+        import os
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        import unittest.mock
+        from pathlib import Path
+
+        assert_true = tc.assert_true
+        assert_equal = tc.assert_equal
+        ENGINE = SUITE_SCRIPT_DIR / "mutation_matrix.py"
+        MATRIX = SUITE_SCRIPT_DIR / "mutation_matrices.json"
+        CI_GATE = SUITE_SCRIPT_DIR / "ci_gate.py"
+
+        # 仓库角色分岔：半导出判红由 `export_repo_face` 单点承担（本件不得再抄一份守卫，
+        # 首跑即把用例108 的 108-M13 锚撞成命中 2 处——变异锚全仓唯一是引擎判据一）
+        face = export_repo_face(tc)
+        forensic = [ENGINE, MATRIX, CI_GATE]
+        missing = [p.name for p in forensic if not p.is_file()]
+        if face == "published":
+            assert_equal(missing, [p.name for p in forensic],
+                         f"V1 发布仓面取证三件套须逐件缺席，实缺 {missing}")
+            tc.mark_passed()
+            return tc
+        assert_equal(missing, [], f"V0 开发仓面取证三件套须全在位，缺 {missing}")
+
+        mm = importlib.import_module("mutation_matrix")
+        EXC = tuple(mm.DEFAULT_SANDBOX_EXCLUDES)
+        CAPS = dict(mm.DEFAULT_SANDBOX_CAPS)
+
+        RUNNER_SRC = '''# -*- coding: utf-8 -*-
+"""假回归 runner：真实 open 读依赖、用 exists() 探存在性，供副本派生用例取数。"""
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+args = sys.argv[1:]
+out = Path(args[args.index("--output") + 1])
+rows = []
+
+
+def add(msg, ok):
+    rows.append({"message": msg, "passed": bool(ok)})
+
+
+add("R0 runner 起跑", True)
+add("R1 target 已读", "TARGET" in (HERE / "target.py").read_text(encoding="utf-8"))
+add("R2 同目录兄弟件在场" if (HERE / "sibling.py").is_file() else "R2 同目录兄弟件缺席", True)
+add("R3 根哨兵件在场" if (ROOT / "AGENTS.md").is_file() else "R3 根哨兵件缺席", True)
+add("R4 规则件已读", len(ROOT.joinpath("程序文件", "配置", "rules.json")
+                       .read_text(encoding="utf-8")) > 0)
+# R6 把根路径字面写进断言 message：源面与副本面此处天然不同串，
+# 归一失效时判据四必须显形（缺这条腿，normalize_roots 摘掉也无人报红）。
+add("R6 根路径字面 " + str(ROOT), True)
+if os.environ.get("MM_FAKE_BIZ") == "1":
+    try:
+        add("R5 业务面可读", len((ROOT / "成果文件" / "视频" / "x.mp4").read_bytes()) >= 0)
+    except OSError:
+        add("R5 业务面可读", False)
+if os.environ.get("MM_FAKE_FAIL") == "1":
+    add("R7 自造失败断言", False)
+bad = any(not r["passed"] for r in rows)
+# MM_FAKE_LIE：失败断言在场却自报 passed——副本基线哨兵的 labels 腿须独立生效
+status = "passed" if (bad and os.environ.get("MM_FAKE_LIE") == "1") else (
+    "failed" if bad else "passed")
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text(json.dumps({"results": [{
+    "name": "fake_case",
+    "status": status,
+    "assertions": rows}]}, ensure_ascii=False), encoding="utf-8")
+# MM_FAKE_NOFLUSH：把本轮取数落点占成目录——记录器 _flush 的 io.open(..., "w") 抛
+# IsADirectoryError 被它自己的 except 吞掉，复现"副本面零读数"这条真实代码路径。
+# 只在 MM_TRACE_OUT 指向副本趟时生效：两趟都零读数会先落源面守卫，证不到副本这条腿。
+_trace_out = os.environ.get("MM_TRACE_OUT") or ""
+if os.environ.get("MM_FAKE_NOFLUSH") == "1" and "_sandbox" in _trace_out:
+    try:
+        os.makedirs(_trace_out + "." + str(os.getpid()))
+    except OSError:
+        pass
+print("[SUMMARY] fake runner done")
+'''
+
+        def _mkroot(td: str) -> Path:
+            root = Path(td)
+            (root / "程序文件" / "脚本").mkdir(parents=True)
+            (root / "程序文件" / "配置").mkdir(parents=True)
+            (root / "成果文件" / "视频").mkdir(parents=True)
+            (root / "过程产物").mkdir(parents=True)
+            (root / "AGENTS.md").write_text("# mini 仓根哨兵件（只被 is_file 探测）\n",
+                                            encoding="utf-8")
+            (root / "程序文件" / "脚本" / "runner.py").write_text(RUNNER_SRC, encoding="utf-8")
+            (root / "程序文件" / "脚本" / "target.py").write_text("TARGET = 1\n", encoding="utf-8")
+            (root / "程序文件" / "脚本" / "sibling.py").write_text("SIBLING = 1\n", encoding="utf-8")
+            (root / "程序文件" / "脚本" / "bigmedia.mp4").write_bytes(b"\0" * 64)
+            (root / "程序文件" / "脚本" / ".hidden").write_text("x\n", encoding="utf-8")
+            (root / "程序文件" / "配置" / "rules.json").write_text('{"k": 1}\n', encoding="utf-8")
+            (root / "程序文件" / "脚本" / "mutation_matrices.json").write_text(
+                json.dumps({"cases": {"fake_case": {"mutations": []}}}, ensure_ascii=False),
+                encoding="utf-8")
+            (root / "成果文件" / "视频" / "x.mp4").write_bytes(b"\0" * 128)
+            (root / "程序文件" / "脚本" / "__pycache__").mkdir(exist_ok=True)
+            (root / "程序文件" / "脚本" / "__pycache__" / "target.cpython-314.pyc").write_bytes(b"x")
+            return root
+
+        def _ev(p, mode="r"):
+            return {"path": str(p), "mode": mode, "flags": 0, "pid": 1}
+
+        # ── A 清单派生层（合成事件，逐档归因）────────────────────────────────
+        with tempfile.TemporaryDirectory() as td:
+            root = _mkroot(td)
+            S = root / "程序文件" / "脚本"
+            events = [_ev(S / "target.py"), _ev(root / "程序文件" / "配置" / "rules.json"),
+                      _ev(root / "成果文件" / "视频" / "x.mp4"),
+                      _ev(S / "__pycache__" / "target.cpython-314.pyc"),
+                      _ev(S / "never_written.tmp"), _ev(Path(td).parent / "外部件.txt"),
+                      _ev(S / "bigmedia.mp4")]
+            declared = [S / "mutation_matrices.json"]
+            man = mm.manifest_from_events(events, root, EXC, declared, True, CAPS)
+            got = {e["path"]: e["via"] for e in man["include"]}
+            assert_equal(got.get("程序文件/脚本/target.py"), "read",
+                         f"A1 被真实读取的件须记 via=read，实得 {got}")
+            assert_equal(got.get("程序文件/脚本/sibling.py"), "closure",
+                         "A2 从未被 open、只由 exists() 探测的同目录兄弟件须由闭包带入"
+                         "（人工清单永远挑不到它，正是 12-06 的形态）")
+            assert_equal(got.get("AGENTS.md"), "closure",
+                         "A3 根目录哨兵件须经**祖先链**闭包带入：只闭包末级目录时副本连"
+                         "工作流根都认不出（本批真跑实测报错即此形态）")
+            assert_true("成果文件/视频/x.mp4" not in got,
+                        f"A4 排除前缀件不得进清单，实得 {sorted(got)}")
+            assert_equal([x["path"] for x in man["excluded"]], ["成果文件/视频/x.mp4"],
+                         f"A4b 排除前缀件须逐件点名，实得 {man['excluded']}")
+            assert_true("程序文件/脚本/never_written.tmp" not in got,
+                        "A5 失败的尝试性读取（不在盘）进清单等于凭空造件")
+            assert_equal(got.get("程序文件/脚本/mutation_matrices.json"), "declared",
+                         f"A6 引擎声明输入即使本轮未被读也要进清单，实得 {got}")
+            assert_true(not any("__pycache__" in k or k.endswith(".pyc") for k in got),
+                        "A7 字节码缓存不是用例依赖：计进清单等于把缓存读成缺件")
+            assert_true("程序文件/脚本/bigmedia.mp4" in got,
+                        "A7b 被**直接读到**的媒体件仍按 read 进清单（caps 只约束闭包面）")
+            man3 = mm.manifest_from_events([_ev(S / "target.py")], root, EXC, [], True, CAPS)
+            got3 = {e["path"] for e in man3["include"]}
+            assert_true("程序文件/脚本/bigmedia.mp4" not in got3,
+                        "A9 未被读到的媒体件不得经闭包进副本——闭包补的是存在性探测面，"
+                        "不是把素材树搬进取证目录")
+            (S / "node_modules").mkdir(exist_ok=True)
+            (S / "node_modules" / "dep.js").write_text("x", encoding="utf-8")
+            (S / "node_modules" / "sibling.js").write_text("x", encoding="utf-8")
+            man4 = mm.manifest_from_events(
+                [_ev(S / "node_modules" / "dep.js")], root, EXC, [], True, CAPS)
+            got4 = {e["path"] for e in man4["include"]}
+            skipped4 = {x["dir"]: x["reason"] for x in man4["closure_skipped"]}
+            assert_true("程序文件/脚本/node_modules" in skipped4
+                        and "工具目录" in skipped4["程序文件/脚本/node_modules"],
+                        f"A14 工具目录须按 skip_dir_names 拒绝闭包并点名，实得 {skipped4}")
+            assert_true("程序文件/脚本/node_modules/sibling.js" not in got4,
+                        f"A14b 被拒绝的目录不得留下半截清单，实得 {sorted(got4)}")
+            assert_true("程序文件/脚本/.hidden" not in got,
+                        "A10 隐藏名不闭包（边界④）：否则取证目录会把 .env 一类一并带走")
+            assert_equal(man["outside_root_reads"], 1,
+                         f"A11 根外读取须计数点名，实得 {man['outside_root_reads']}")
+            dm = Path(td) / "dest"
+            (dm / "程序文件" / "脚本").mkdir(parents=True)
+            (dm / "其他.py").write_text("x", encoding="utf-8")
+            dman = {"include": [{"path": "程序文件/脚本/target.py", "via": "read"}]}
+            dev = lambda rel, mode="r": {"path": str(dm / rel), "mode": mode,
+                                         "flags": 0, "pid": 9}
+            gaps = mm.sandbox_holes(
+                [dev("程序文件/脚本/__pycache__/target.pyc"),
+                 dev("程序文件/脚本/missing.py"),
+                 dev("out.txt", "w"), dev("out.txt"),
+                 dev("其他.py"),
+                 dev("成果文件/视频/x.mp4")], dman, dm, EXC)
+            assert_equal(gaps["cache_attempts"], ["程序文件/脚本/__pycache__/target.pyc"],
+                         f"A12 缓存读取须单列，不得冒充缺件，实得 {gaps}")
+            assert_equal([h["path"] for h in gaps["holes"]],
+                         ["成果文件/视频/x.mp4", "程序文件/脚本/missing.py"],
+                         f"A13 缺件取「读模式且结束时不在盘」，实得 {gaps['holes']}")
+            assert_equal([h["path"] for h in gaps["holes"] if h.get("under_excluded_prefix")],
+                         ["成果文件/视频/x.mp4"],
+                         f"A13b 按排除策略不复制的缺件须带标记，与「被漏挑」分开；实得 {gaps['holes']}")
+            assert_equal(gaps["self_produced"], ["out.txt"],
+                         f"A13c 本轮写过又读回的用例自建件不算缺件，实得 {gaps['self_produced']}")
+            assert_equal(gaps["unexpected"], ["其他.py"],
+                         f"A13d 在盘却既非清单件又非本轮所写，须报清单外既有文件，"
+                         f"实得 {gaps['unexpected']}")
+            tight = dict(CAPS, max_files_per_dir=2)
+            man2 = mm.manifest_from_events([_ev(S / "target.py")], root, EXC, [], True, tight)
+            skipped = {x["dir"]: x["reason"] for x in man2["closure_skipped"]}
+            assert_true("程序文件/脚本" in skipped,
+                        f"A8 超上限目录须点名不闭包，实得 {skipped}")
+            assert_true("程序文件/脚本/sibling.py" not in
+                        {e["path"] for e in man2["include"]},
+                        "A8b 被拒绝闭包的目录不得留下半截清单")
+
+        # ── B 取数记录器（成对守卫与清轮）───────────────────────────────────
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            try:
+                mm.run_case(out_dir / "runner.py", "c", out_dir, 5,
+                            trace_prefix=out_dir / "_trace_x")
+                assert_true(False, "B1 只给 trace_prefix 不给 bootstrap 必须抛错——"
+                                   "静默降级等于把「清单派生自读集」退化成「派生自空集」")
+            except ValueError as e:
+                assert_true("成对" in str(e), f"B1 成对守卫须点名原因，实得 {e}")
+            for name in ("_trace_a.111", "_trace_a.222", "_trace_b.333"):
+                (out_dir / name).write_text("{}", encoding="utf-8")
+            removed = mm.clear_trace_files(out_dir / "_trace_a")
+            assert_equal(removed, 2, f"B2 清轮须按本前缀逐个删净，实删 {removed}")
+            assert_equal([(out_dir / n).exists() for n in ("_trace_a.111", "_trace_a.222")],
+                         [False, False],
+                         "B2c 清轮须真把上一轮取数件删掉——只核返回值不核在位，等于把"
+                         "「计数对着但文件还在盘」读成通过，下一轮读数照旧并入旧集")
+            assert_true((out_dir / "_trace_b.333").is_file(),
+                        "B2b 清轮只清本前缀，不得顺手删同目录其他标签的取数件")
+            boot = mm.install_trace_bootstrap(out_dir)
+            assert_true((boot / "sitecustomize.py").is_file(),
+                        "B3 记录器须真能落盘（不可安装即整个取数面为空，属最危险假绿）")
+            class _Probe:
+                def __init__(self, rc, out="", err=""):
+                    self.returncode, self.stdout, self.stderr = rc, out, err
+            with unittest.mock.patch.object(mm.subprocess, "run",
+                                            lambda *a, **kw: _Probe(0)):
+                fresh = mm.install_trace_bootstrap(out_dir / "boot1")
+            assert_equal((fresh / "sitecustomize.py").read_text(encoding="utf-8"),
+                         mm.TRACE_BOOTSTRAP,
+                         "B3b 宿主无可导入 sitecustomize 时须新建记录器，且落盘字节与本件常量"
+                         "逐字一致（副本里生效的必须是被审的那份取数面）")
+            foreign = out_dir / "第三方包" / "sitecustomize.py"
+            refused = "未拒绝"
+            with unittest.mock.patch.object(mm.subprocess, "run",
+                                            lambda *a, **kw: _Probe(1, str(foreign))):
+                try:
+                    mm.install_trace_bootstrap(out_dir / "boot2")
+                except RuntimeError as e:
+                    refused = "遮蔽" in str(e) or f"原因未点名遮蔽：{e}"
+            assert_equal(refused, True,
+                         "B4 宿主已存在可导入 sitecustomize 时必须拒绝注入（同名模块只生效一个，"
+                         "清单会「看着齐全」却少一整条取数面），且拒绝原因须点名遮蔽")
+            own = out_dir / mm.TRACE_SITE_DIR
+            own.mkdir(parents=True, exist_ok=True)
+            (own / "sitecustomize.py").write_text(mm.TRACE_BOOTSTRAP, encoding="utf-8")
+            with unittest.mock.patch.object(mm.subprocess, "run",
+                                            lambda *a, **kw:
+                                            _Probe(1, str(own / "sitecustomize.py"))):
+                reused = mm.install_trace_bootstrap(out_dir / "boot3")
+            assert_equal(str(reused), str(own),
+                         "B5 那个 sitecustomize 本身就是本件记录器时须复用外层目录——"
+                         "各进程落点由各自的 MM_TRACE_OUT 决定，拒绝等于把嵌套取证堵死")
+            assert_equal((out_dir / "boot3").exists(), False,
+                         "B5b 复用外层记录器时不得另建一份同名模块（两份字节不同即无从判定哪份在生效）")
+
+        # ── C 两趟流程真跑（源面 → 副本）────────────────────────────────────
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _mkroot(td)
+            out_dir = root / "过程产物" / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            dest = root / "candidate"
+            muts = [{"id": "F1", "target": "程序文件/脚本/target.py",
+                     "anchor": "TARGET = 1", "replacement": "TARGET = 2",
+                     "expect": ["R1"]}]
+            rep = mm.build_sandbox(root, dest, root / "程序文件" / "脚本" / "runner.py",
+                                   root / "程序文件" / "脚本" / "mutation_matrices.json",
+                                   "fake_case", muts, out_dir, 120, EXC, True, CAPS)
+            m = rep.get("manifest") or {}
+            assert_equal(rep.get("verdict"), "PASS",
+                         f"C1 干净副本应判 PASS，实得 {rep.get('verdict')} / {rep.get('reason')}")
+            assert_equal(rep.get("sequence_identity", {}).get("same"), True,
+                         "C2 副本断言序列须与源面逐条同形"
+                         "（序列明细含源面哈希，落 temp 诊断件，不进判定面）")
+            nrm = mm.normalize_roots(f"副本断言 {dest}", root, dest)
+            assert_equal(nrm, f"副本断言 {Path(root).resolve()}",
+                         "C21 路径归一须把副本根写回源根——判据四的可比性前提"
+                         "（实得串含临时根，落 temp 诊断件，不进判定面）")
+            assert_equal(mm.normalize_roots("与本仓无关的文本", root, dest),
+                         "与本仓无关的文本",
+                         "C21b 断言里无根路径字面时归一不得改动内容（否则 C2 比的是改写量而非行为）")
+            assert_equal(m.get("via_closure", 0) > 0, True,
+                         f"C3 清单须含闭包带入的存在性依赖件，实得来源分档 {m}")
+            assert_true(not any(e["path"].startswith(EXC) for e in
+                               json.loads((out_dir / "sandbox_manifest.json")
+                                          .read_text(encoding="utf-8"))["include"]),
+                        "C4 清单内不得出现排除前缀件（否则取证目录变成生产面）")
+            src_mp4 = root / "成果文件" / "视频" / "x.mp4"
+            ent = {e["path"]: e for e in json.loads(
+                (out_dir / "sandbox_manifest.json").read_text(encoding="utf-8"))["include"]}
+            tgt = ent.get("程序文件/脚本/target.py")
+            assert_true(tgt is not None and (dest / "程序文件" / "脚本" / "target.py").is_file(),
+                        f"C5 清单件须真落位，清单 {sorted(ent)[:4]}…")
+            dtp = dest / "程序文件" / "脚本" / "sibling.py"
+            assert_equal(dtp.stat().st_mtime_ns,
+                         (root / "程序文件" / "脚本" / "sibling.py").stat().st_mtime_ns,
+                         "C6 副本须保留 mtime（用例里「某文件比规则件旧」类判断才同形）")
+            un = m.get("unused_in_sandbox") or {}
+            assert_equal(un.get("read_or_declared"),
+                         ["程序文件/脚本/mutation_matrices.json"],
+                         f"C7 read 件在副本内须全部被触及，未触及只允许声明输入；实得 "
+                         f"{un.get('read_or_declared')}")
+            assert_true(un.get("by_via", {}).get("closure", 0) > 0,
+                        f"C8 闭包件未被读到属存在性平价，须单列而非与 read 混成一个冗余数；"
+                        f"实得 {un.get('by_via')}")
+            assert_equal(src_mp4.is_file(), True, "C9 业务面夹具须在源面在位（判据非空跑）")
+
+            dest2 = root / "candidate_noclosure"
+            rep2 = mm.build_sandbox(root, dest2, root / "程序文件" / "脚本" / "runner.py",
+                                    root / "程序文件" / "脚本" / "mutation_matrices.json",
+                                    "fake_case", muts, out_dir, 120, EXC, False, CAPS)
+            assert_equal(rep2.get("verdict"), "FAIL",
+                         f"C10 关掉闭包后必须显形为 FAIL，实得 {rep2.get('verdict')}")
+            assert_true("断言序列" in (rep2.get("reason") or ""),
+                        f"C11 存在性缺件的唯一显形位是断言序列（缺件读数为 0 也要红）："
+                        f"{rep2.get('reason')}")
+            assert_equal(len(rep2.get("gaps", {}).get("holes", [])), 0,
+                         "C12 本夹具须真的复现「缺件读不出来」的结构：holes 为 0 而序列不等"
+                         "——若某天 holes 变非零，说明取数面已能捕获 exists()，"
+                         "判据四的立论前提变化，本断言即显形要求重审")
+
+            with unittest.mock.patch.dict(os.environ, {"MM_FAKE_BIZ": "1"}):
+                rep4 = mm.build_sandbox(root, root / "candidate_biz",
+                                        root / "程序文件" / "脚本" / "runner.py",
+                                        root / "程序文件" / "脚本" / "mutation_matrices.json",
+                                        "fake_case", muts, out_dir, 120, EXC, True, CAPS)
+            holes4 = rep4.get("gaps", {}).get("holes", [])
+            assert_equal(rep4.get("verdict"), "FAIL",
+                         f"C15 排除前缀件被读到却未复制，仍须判 FAIL，实得 "
+                         f"{rep4.get('verdict')} / {rep4.get('reason')}")
+            assert_true(any(h["path"] == "成果文件/视频/x.mp4"
+                            and h.get("under_excluded_prefix") for h in holes4),
+                        "C16 该缺件须带 under_excluded_prefix 标记，与「被漏挑」分开"
+                        "（holes 明细含子进程 pid，落 temp 诊断件，不进判定面）")
+            assert_true(any(x.get("path") == "成果文件/视频/x.mp4"
+                            for x in rep4.get("manifest", {}).get("excluded_reads", [])),
+                        "C17 源面须把该件记为 excluded_reads（被读到但不复制），否则报告会被"
+                        "读成「用例没碰业务面」")
+
+            with unittest.mock.patch.dict(os.environ, {"MM_FAKE_LIE": "1",
+                                                       "MM_FAKE_FAIL": "1"}):
+                rep5 = mm.build_sandbox(root, root / "candidate_lie",
+                                        root / "程序文件" / "脚本" / "runner.py",
+                                        root / "程序文件" / "脚本" / "mutation_matrices.json",
+                                        "fake_case", muts, out_dir, 120, EXC, True, CAPS)
+            assert_equal(rep5.get("verdict"), "UNTESTED",
+                         f"C19 自报 passed 却带失败断言的基线仍不干净，须判未测，实得 "
+                         f"{rep5.get('verdict')} / {rep5.get('reason')}")
+            assert_true("基线" in (rep5.get("reason") or ""),
+                        "C20 labels 腿须独立于 status 生效（四态纪律：失败不得被二元状态洗白）")
+
+            with unittest.mock.patch.dict(os.environ, {"MM_FAKE_FAIL": "1"}):
+                rep3 = mm.build_sandbox(root, root / "candidate_dirty",
+                                        root / "程序文件" / "脚本" / "runner.py",
+                                        root / "程序文件" / "脚本" / "mutation_matrices.json",
+                                        "fake_case", muts, out_dir, 120, EXC, True, CAPS)
+            assert_equal(rep3.get("verdict"), "UNTESTED",
+                         f"C13 源面基线不干净时不得裁副本，实得 {rep3.get('verdict')} / "
+                         f"{rep3.get('reason')}")
+            assert_true("基线" in (rep3.get("reason") or ""),
+                        f"C14 未测原因须点名是基线问题，实得 {rep3.get('reason')}")
+
+            # C22-C25 副本趟零取数事件（fail-open 收口，与源面「空清单即未测」同判据形态）
+            # 本趟自占取证目录：与前几趟共用 out_dir 时，副本趟的读数不只属于本趟，
+            # 「本趟零读数」这条前提就只剩"上一轮清轮真把文件删掉了"在维持。
+            out_dir_nf = root / "过程产物" / "out_noflush"
+            out_dir_nf.mkdir(parents=True, exist_ok=True)
+            with unittest.mock.patch.dict(os.environ, {"MM_FAKE_NOFLUSH": "1"}):
+                rep6 = mm.build_sandbox(root, root / "candidate_noflush",
+                                        root / "程序文件" / "脚本" / "runner.py",
+                                        root / "程序文件" / "脚本" / "mutation_matrices.json",
+                                        "fake_case", muts, out_dir_nf, 120, EXC, True, CAPS)
+            src_ev = len(mm.read_trace_events(out_dir_nf / "_trace_source"))
+            sand_ev = len(mm.read_trace_events(out_dir_nf / "_trace_sandbox"))
+            assert_true(src_ev > 0 and sand_ev == 0,
+                        f"C22 注入须只打掉副本面读数（源 {src_ev} 条 / 副本 {sand_ev} 条）"
+                        "——两趟都零读数落的是源面守卫，证不到副本这条腿")
+            _sj = out_dir_nf / "_mut_fake_case_sandbox-verify.json"
+            _sst = json.loads(_sj.read_text(encoding="utf-8"))["results"][0]["status"] \
+                if _sj.is_file() else "no-file"
+            assert_equal(_sst, "passed",
+                         "C23 副本趟本身须跑成（status=passed）：零读数必须是「看着跑完却没取数」"
+                         f"而不是「没跑成」，否则验的是 no-json 腿；实得 {_sst}")
+            assert_equal(rep6.get("verdict"), "UNTESTED",
+                         f"C24 副本趟零取数事件须判 UNTESTED，实得 {rep6.get('verdict')} / "
+                         f"{rep6.get('reason')}")
+            assert_true("副本" in (rep6.get("reason") or ""),
+                        f"C25 未测原因须点名是副本趟取数面失效，实得 {rep6.get('reason')}")
+
+            # 易变读数（源面序列哈希 / 临时根 / 子进程 pid）改落 temp 诊断件：进判定面即
+            # 令「同一候选物两次复跑的 message 序列逐位相等」无从成立（§15.3 停点第二成因）。
+            (out_dir / "153_message_diagnostics.json").write_text(
+                json.dumps({"c2_sequence_identity": rep.get("sequence_identity"),
+                            "c21_normalized": nrm,
+                            "c16_holes": holes4},
+                           ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # ── C27 取证三件套的在位判定须落在真实打开上 ──────────────────────
+        # 存在理由：判定若走 exists()，该分支在本用例的取数面里不留痕迹，副本清单结构上
+        # 补不到它（引擎隔离副本段边界④的实例）。本腿自己装钩复跑一次单点取数即可判定，
+        # 不另建第二套取数面。
+        _probe_ev, _probe_on = [], [True]
+
+        def _probe_audit(event, args):
+            if _probe_on[0] and event == "open" and args:
+                _probe_ev.append(str(args[0]))
+
+        sys.addaudithook(_probe_audit)
+        export_repo_face(tc)
+        _probe_on[0] = False
+        _trio_names = {"publish_export_gate.py", "publish_redact_terms.json",
+                       "发布仓导出清单_方案B.md"}
+        _opened_names = {Path(x).name for x in _probe_ev}
+        assert_equal(sorted(_trio_names - _opened_names), [],
+                     f"C27 脱敏三件套的在位判定须经真实打开（不发 audit 事件即进不了副本读集），"
+                     f"未在取数面：{sorted(_trio_names - _opened_names)}")
+
+        # ── D 判据文案单源 ────────────────────────────────────────────────
+        assert_equal(len(mm.SANDBOX_CRITERIA), 3,
+                     f"D1 隔离副本判据须三组齐备（与 CRITERIA 分立，避免两套判据互相顶号）："
+                     f"{mm.SANDBOX_CRITERIA}")
+        for doc in [SUITE_SCRIPT_DIR.parent.parent / "AI视频制作工作流模板" /
+                    "整改接手简报_声学数据篇复盘_20261204.md",
+                    SUITE_SCRIPT_DIR.parent.parent / "AGENTS.md"]:
+            if not doc.is_file():
+                continue
+            body = doc.read_text(encoding="utf-8")
+            dup = [c for c in mm.SANDBOX_CRITERIA if c in body]
+            assert_equal(dup, [],
+                         f"D2 {doc.name} 不得复述判据全文（单源住引擎，文档只留指针），"
+                         f"重复 {dup}")
+
+        # ── E 两次独立进程复跑的 message 序列逐位相等 ──────────────────────
+        # 存在理由（简报 §15.3 停点第二成因）：本用例 message 曾内嵌源面序列哈希、临时根
+        # 与子进程 pid，同一候选物两次复跑逐位不等，序列对照被易变值污染。易变值已移入
+        # temp 诊断件；本腿在用例内用两个独立进程复跑自己并逐位比对，使该性质可自证，
+        # 不依赖外部一次性探针。子进程带 MM_153_SELF_REPLAY=1 跳过本腿（否则递归）；
+        # 外层取数会话的 MM_TRACE_OUT 与 _trace_site 须摘掉，否则子进程读数并入外层清单。
+        if os.environ.get("MM_153_SELF_REPLAY") != "1":
+            _self = SUITE_SCRIPT_DIR / "regression_test.py"
+            _case = "isolation_sandbox_manifest_derives_from_readset"
+            _seqs = []
+            with tempfile.TemporaryDirectory() as td2:
+                for _tag in ("A", "B"):
+                    _j = Path(td2) / f"replay_{_tag}.json"
+                    _env = dict(os.environ, MM_153_SELF_REPLAY="1",
+                                PYTHONDONTWRITEBYTECODE="1")
+                    _env.pop("MM_TRACE_OUT", None)
+                    _pp = [x for x in (_env.get("PYTHONPATH") or "").split(os.pathsep)
+                           if x and Path(x).name != mm.TRACE_SITE_DIR]
+                    if _pp:
+                        _env["PYTHONPATH"] = os.pathsep.join(_pp)
+                    else:
+                        _env.pop("PYTHONPATH", None)
+                    try:
+                        subprocess.run(
+                            [sys.executable, "-B", "-X", "utf8", str(_self),
+                             "--run-case", _case, "--output", str(_j)],
+                            cwd=str(SUITE_SCRIPT_DIR), capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", env=_env, timeout=600)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    _rows = []
+                    if _j.is_file():
+                        try:
+                            _rows = [a.get("message", "").strip() for a in
+                                     json.loads(_j.read_text(encoding="utf-8"))
+                                     ["results"][0].get("assertions", [])]
+                        except (ValueError, KeyError, IndexError, TypeError):
+                            _rows = []
+                    _seqs.append(_rows)
+            _a, _b = _seqs
+            _first = next((i for i, (x, y) in enumerate(zip(_a, _b)) if x != y), None)
+            assert_equal((len(_a) > 0, len(_b) > 0, _first, _a == _b),
+                         (True, True, None, True),
+                         "C26 本用例 message 序列在两次独立进程复跑间须逐位相等"
+                         "（首分歧位 None；易变值已移出判定面，见 temp 诊断件）")
+
+        tc.mark_passed()
+    except Exception as e:
+        import traceback
+        tc.mark_failed("isolation sandbox manifest error: " + str(e) + "\n"
+                       + traceback.format_exc())
+    return tc
+
+
 def test_single_source_and_repo_hygiene() -> RegressionTestCase:
     """用例107：单源收敛与仓库卫生（2026-10-16 全面审计批）。
 
@@ -21533,7 +24010,7 @@ def test_boundaries_probe_names_flat_frames() -> RegressionTestCase:
                 '<div id="scene1" data-scene-id="s1"></div>'
                 '<div id="scene2" data-scene-id="s2"></div>'
                 '<div id="scene3" data-scene-id="s3"></div>'
-                '<div id="root" data-duration="40"></div>'
+                '<div id="root" data-width="1080" data-height="1920" data-duration="40"></div>'
                 '<script>var T = { s0: 0.0, s1: 2.0, s2: 10.0, s3: 20.0 };</script>')
         ordered, _starts = cv.scene_starts(html)
         tc.assert_equal(ordered, ["s0", "s1", "s2", "s3"],
@@ -21555,7 +24032,7 @@ def test_boundaries_probe_names_flat_frames() -> RegressionTestCase:
             vals[5.6] = 0.0001     # 4 位舍入会显示成 0.0000，原始值非 0
             calls = []
 
-            def fake_shoot(chrome, probe, t, out):
+            def fake_shoot(chrome, probe, t, out, size):
                 calls.append(t)
                 out.write_bytes(b"PNG")
 
@@ -21568,7 +24045,7 @@ def test_boundaries_probe_names_flat_frames() -> RegressionTestCase:
             cv.boundary_window = lambda start, total=None: list(pinned)
             try:
                 row = cv.probe_boundary(object(), work / "probe.html", "s3", 5.5,
-                                        work, None, False)
+                                        work, None, False, (1080, 1920))
             finally:
                 cv.shoot, cv.vbc.measure_content_coverage, cv.boundary_window = old_triple
             tc.assert_equal(len(calls), len(pinned),
@@ -21601,11 +24078,15 @@ def test_boundaries_probe_names_flat_frames() -> RegressionTestCase:
             proj.mkdir()
             (proj / "index.html").write_text(html, encoding="utf-8")
             seen = []
-            old = (cv.find_chrome, cv.make_probe, cv.probe_boundary)
+            old = (cv.find_chrome, cv.make_probe, cv.probe_boundary, cv.read_driver_status,
+                   cv.capture_jobs)
             cv.find_chrome = lambda: "fake-chrome"
             cv.make_probe = lambda src, work: (work / "probe.html", [])
+            cv.read_driver_status = lambda *a, **k: cv.DRIVER_OK
+            cv.capture_jobs = lambda *a, **k: {"browser_launches": 1, "samples": len(a[2]), "session_mode": "stub"}
 
-            def fake_boundary(chrome, probe, sid, start, work, total, verbose):
+            def fake_boundary(chrome, probe, sid, start, work, total, verbose, size,
+                              pre_captured=None):
                 seen.append((sid, start))
                 return {"sid": sid, "start": start, "frames": [(start, 0.2)],
                         "blanks": [round(start, 2)] if sid == "s2" else []}
@@ -21614,7 +24095,8 @@ def test_boundaries_probe_names_flat_frames() -> RegressionTestCase:
             try:
                 code = cv.run_boundaries(proj / "index.html", False)
             finally:
-                cv.find_chrome, cv.make_probe, cv.probe_boundary = old
+                (cv.find_chrome, cv.make_probe, cv.probe_boundary, cv.read_driver_status,
+                 cv.capture_jobs) = old
             tc.assert_equal([s for s, _t in seen], ["s0", "s1", "s2", "s3"],
                             "F1 边界腿须按 T 块全部起点采窗（短场一并采，不继承豁免）")
             tc.assert_equal(seen[1][1], 2.0, "F2 采窗起点取 T 块声明值")
@@ -21640,7 +24122,7 @@ def test_boundaries_probe_names_flat_frames() -> RegressionTestCase:
             hvals[167.3] = 0.0419
             hc = []
 
-            def fake_shoot_h(chrome, probe, t, out):
+            def fake_shoot_h(chrome, probe, t, out, size):
                 hc.append(t)
                 out.write_bytes(b"PNG")
 
@@ -21653,7 +24135,7 @@ def test_boundaries_probe_names_flat_frames() -> RegressionTestCase:
             cv.head_window = lambda start, total=None: list(pinned_h)
             try:
                 hrow = cv.probe_head(object(), work / "probe.html", "s8", 165.8,
-                                     work, None, False)
+                                     work, None, False, (1080, 1920))
             finally:
                 cv.shoot, cv.vbc.measure_content_coverage, cv.head_window = old_h
             tc.assert_equal(len(hc), len(pinned_h),
@@ -21836,6 +24318,18 @@ def test_boundaries_probe_names_flat_frames() -> RegressionTestCase:
                            and "timeout" in str(_got3.get("reason")),
                            "H9 采样超时须单独归因（实测并发负载下 117 帧可超 300s，"
                            "混进 launch-or-parse-failed 即把机器慢读成取数断链）")
+            import content_vacuum_precheck as _cvp_t
+            tc.assert_equal(_cvp_t.session_capture_timeout(3), 180,
+                            "H9b 单会话取证超时下限 180s 保持")
+            tc.assert_equal(_cvp_t.session_capture_timeout(30), 360,
+                            "H9b2 单会话取证超时按时刻数线性预算保持")
+            tc.assert_equal(_cvp_t.session_capture_timeout(117), 900,
+                            "H9b3 117 时刻封顶到 900s（不再算出不可达的 1230s）")
+            tc.assert_true(_cvp_t.session_capture_timeout(117)
+                           == _cvp_t.SESSION_CAPTURE_TIMEOUT,
+                           "H9b4 117 时刻封顶值等于 SESSION_CAPTURE_TIMEOUT")
+            tc.assert_true("cv.SESSION_CAPTURE_TIMEOUT" in hm_src,
+                           "H9b5 场头取数外层超时引用 content_vacuum_precheck 单源常量")
         finally:
             pr.subprocess.run = _saved_run
             import shutil as _sh
@@ -22530,9 +25024,36 @@ def test_scene_patch_script_attribution() -> RegressionTestCase:
                             "sidecar-no-script-attribution")
 
                 write_sidecar(html0)
-                full_reason(build_html(script=script_for(comment="// 只加一行注释")),
-                            "C8 只改注释（语句键集不变）",
+                v8, ch8, r8, _ = classify_with(build_html(script=script_for(comment="// 只加一行注释")))
+                tc.assert_equal((v8, ch8, r8), ("REUSE", [], "no-scene-content-change"),
+                                "C8 只改注释（去注释语句序列不变）→ REUSE，不得无视觉变化却触发 FULL")
+                html_str_a = build_html(script=script_for().replace(
+                    'window.__timelines = { main: tl };',
+                    'var label = "A  B";\nwindow.__timelines = { main: tl };'))
+                html_str_b = build_html(script=script_for().replace(
+                    'window.__timelines = { main: tl };',
+                    'var label = "A B";\nwindow.__timelines = { main: tl };'))
+                write_sidecar(html_str_a)
+                full_reason(html_str_b,
+                            "C8d 字符串字面量内空白变化（语义变化）→ FULL，不得归一后 REUSE",
                             "script-format-or-order-changed")
+                write_sidecar(html0)
+                base_lines = script_for().splitlines()
+                i1 = next(i for i, ln in enumerate(base_lines) if ln.startswith('tl.to("#s1-a"'))
+                i2 = next(i for i, ln in enumerate(base_lines) if ln.startswith('tl.to("#s2-a"'))
+                swapped = list(base_lines)
+                swapped[i1], swapped[i2] = swapped[i2], swapped[i1]
+                full_reason(build_html(script="\n".join(swapped)),
+                            "C8b 语句重排（语句键集相同但顺序变了）",
+                            "script-format-or-order-changed")
+                old_nocode = write_sidecar(html0)
+                old_nocode.pop("script_code_hash", None)
+                pr.sidecar_path.write_text(json.dumps(old_nocode, ensure_ascii=False),
+                                           encoding="utf-8")
+                full_reason(build_html(script=script_for(comment="// 只加一行注释")),
+                            "C8c 旧 sidecar 缺 script_code_hash（注释改动按修复前行为退回 FULL）",
+                            "script-format-or-order-changed")
+                write_sidecar(html0)
                 # 场景外残余面：结构与 script src 仍须整份否决（脚本正文被摘出，
                 # 但不等于"场景外什么都没有面"）
                 full_reason(html0.replace('data-height="1080"', 'data-height="1080" data-note="x"'),
@@ -22580,6 +25101,12 @@ def test_scene_patch_script_attribution() -> RegressionTestCase:
                                and any("scenes" in x for x in attrib.values()),
                                "D4 夹具同时含可归属与不可归属语句（两腿都在场，"
                                "否则 C 段是空跑）")
+                fp_comment = sp.extract_fingerprints(
+                    build_html(script=script_for(comment="// 仅注释变化")), pr.config,
+                    pr.source_dir / "narration.json")
+                tc.assert_true(fp_comment.get("script_code_hash") == fp.get("script_code_hash")
+                               and fp_comment.get("script_hash") != fp.get("script_hash"),
+                               "D5 去注释语句序列哈希对纯注释/格式化稳定，原始脚本哈希仍变化")
 
                 tc.mark_passed()
             finally:
@@ -23201,6 +25728,159 @@ def test_layout_fullness_descriptive_face() -> RegressionTestCase:
     return tc
 
 
+def test_quarantine_release_lock_scope() -> RegressionTestCase:
+    tc = RegressionTestCase("quarantine_release_lock_scope", "核销入口持锁现读、冲突零写入、异常释放")
+    try:
+        import hashlib
+        from unittest.mock import patch
+        import pipeline_runner as pr
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            config = base / "config.json"
+            config.write_text(json.dumps({"paths": {
+                "html_project": "lock-fixture", "temp_subdir": "lock-fixture",
+                "video_name": "fixture.mp4"}, "tts_enabled": False}), encoding="utf-8")
+            with patch.object(pr, "TEMP_BASE", base / "temp"), \
+                    patch.object(pr, "OUTPUT_DIR", base / "output"), \
+                    patch.object(pr, "DELIVERY_REGISTRY", base / "registry.json"):
+                runner = pr.PipelineRunner(config)
+                runner.temp_dir.mkdir(parents=True)
+                runner.output_file.parent.mkdir()
+                runner.output_file.write_bytes(b"SYNTHETIC-LOCK-FIXTURE")
+                runner._quarantine_failed_slot(runner.output_file, {
+                    "verdict": "FAIL", "errors": ["fixture"]})
+                man = runner._quarantine_manifest_path()
+                entry = json.loads(man.read_text(encoding="utf-8"))[-1]
+                Path(entry["to"]).rename(runner.output_file)
+                pr.DELIVERY_REGISTRY.write_text(json.dumps({"deliveries": [{
+                    "video": runner.output_file.name,
+                    "sha256": hashlib.sha256(runner.output_file.read_bytes()).hexdigest()
+                }]}), encoding="utf-8")
+                paths = (runner.state.path, man, pr.DELIVERY_REGISTRY, runner.output_file)
+
+                def snapshot():
+                    return [p.read_bytes() for p in paths]
+
+                def cli(extra):
+                    with patch.object(sys, "argv", ["pipeline_runner.py", "--config",
+                                                   str(config), "--release-quarantine", *extra]):
+                        try:
+                            pr.main()
+                        except SystemExit as exc:
+                            return exc.code
+                    return None
+
+                holder = pr.PipelineLock(runner.temp_dir, pid=os.getpid() + 100000)
+                holder._write("postprocess")
+                before, lock_before = snapshot(), holder.path.read_bytes()
+                try:
+                    tc.assert_equal(cli([]), 1, "L1 新鲜异进程锁阻止 CLI 核销")
+                    tc.assert_equal(snapshot(), before, "L2 锁冲突时状态、清单、台账和实物字节不变")
+                    tc.assert_equal(holder.path.read_bytes(), lock_before, "L3 不改写或释放另一持有者的锁")
+                    tc.assert_equal(runner.release_quarantine(), 1, "L4 直接方法调用同样不能绕过新鲜锁")
+                    tc.assert_equal(snapshot(), before, "L5 直接调用冲突仍零业务写入")
+                    for extra in (["--force"], ["--fresh", "--confirm-fresh"],
+                                  ["--take-over-lock"], ["--sdl", "not-used.yaml"],
+                                  ["--status"], ["--resume"], ["--step", "render"],
+                                  ["--quick-fix"]):
+                        with patch.object(pr, "PipelineRunner", side_effect=AssertionError("constructor reached")), \
+                                patch.object(pr, "compile_sdl", side_effect=AssertionError("compiler reached")):
+                            try:
+                                code = cli(extra)
+                            except AssertionError:
+                                code = "side-effect-entry-reached"
+                        tc.assert_equal(code, 2, f"L6 冲突参数须在构造/编译前拒绝：{extra}")
+                    config_data = json.loads(config.read_text(encoding="utf-8"))
+                    config_data["engine"] = "openmontage"
+                    config.write_text(json.dumps(config_data), encoding="utf-8")
+                    from unittest.mock import Mock
+                    fake_engine = Mock()
+                    fake_engine.OpenMontageRunner.side_effect = AssertionError("wrong engine")
+                    with patch.dict(sys.modules, {"openmontage_runner": fake_engine}):
+                        try:
+                            code = cli([])
+                        except AssertionError:
+                            code = "wrong-engine-routed"
+                    tc.assert_equal(code, 2, "L7 配置选到不支持的引擎须拒绝核销而非启动生产链")
+                    config_data.pop("engine")
+                    config.write_text(json.dumps(config_data), encoding="utf-8")
+                finally:
+                    holder.release()
+
+                runner = pr.PipelineRunner(config)
+                original_acquire = pr.PipelineLock.acquire
+                original_load = pr.PipelineState._load
+                original_write = pr.atomic_write_json
+                events = []
+
+                def acquire(lock, *args, **kwargs):
+                    result = original_acquire(lock, *args, **kwargs)
+                    if result[0]:
+                        latest = pr.PipelineState(runner.state.path)
+                        latest.data["other_writer_marker"] = "must-survive"
+                        latest.save()
+                    return result
+
+                def observe_load(state):
+                    held = pr.PipelineLock(runner.temp_dir).holder()
+                    events.append(("read", bool(held and held["pid"] == os.getpid())))
+                    return original_load(state)
+
+                def observe_write(path, payload, *args, **kwargs):
+                    if Path(path) in (runner.state.path, man):
+                        held = pr.PipelineLock(runner.temp_dir).holder()
+                        events.append(("write", bool(held and held["pid"] == os.getpid())))
+                    return original_write(path, payload, *args, **kwargs)
+
+                with patch.object(pr.PipelineLock, "acquire", acquire), \
+                        patch.object(pr.PipelineState, "_load", observe_load), \
+                        patch.object(pr, "atomic_write_json", observe_write):
+                    code = runner.release_quarantine()
+                state = json.loads(runner.state.path.read_text(encoding="utf-8"))
+                entries = json.loads(man.read_text(encoding="utf-8"))
+                tc.assert_equal(code, 0, "L8 合法核销返回成功")
+                tc.assert_equal(state.get("other_writer_marker"), "must-survive",
+                                "L9 取得锁后现读，保留起锁间隙的新状态字段")
+                tc.assert_equal(state.get("slot_quarantine"), entries[-1], "L10 状态和清单逐字段一致")
+                tc.assert_equal(entries[-1].get("verdict"), "RELEASED", "L11 实物与登记一致才核销")
+                tc.assert_true(events and {e[0] for e in events} == {"read", "write"}
+                               and all(e[1] for e in events), "L12 现读和落盘全过程均在持锁窗口")
+                tc.assert_true(not holder.path.exists(), "L13 成功返回后释放锁")
+                before = snapshot()
+                tc.assert_equal(cli([]), 0, "L14 重复 CLI 核销仍成功")
+                tc.assert_equal(snapshot(), before, "L15 重复核销幂等且不动实物")
+
+                for error_at in ("reconcile", "reload"):
+                    target = (patch.object(runner, "_reconcile_slot_quarantine", side_effect=OSError("injected"))
+                              if error_at == "reconcile" else
+                              patch.object(pr.PipelineState, "_load", side_effect=OSError("injected")))
+                    with target:
+                        try:
+                            runner.release_quarantine()
+                            raised = False
+                        except OSError:
+                            raised = True
+                    tc.assert_true(raised, f"L16 {error_at} 故障不吞异常")
+                    tc.assert_true(not holder.path.exists(), f"L17 {error_at} 故障仍释放锁")
+                    tc.assert_equal(snapshot(), before, f"L18 {error_at} 故障不额外写业务文件")
+
+                entry.pop("released", None)
+                man.write_text(json.dumps([entry]), encoding="utf-8")
+                pr.DELIVERY_REGISTRY.write_text(json.dumps({"deliveries": []}), encoding="utf-8")
+                tc.assert_equal(cli([]), 1, "L19 无登记背书仍 FAIL，不因持锁而放行")
+                tc.assert_true("released" not in json.loads(man.read_text(encoding="utf-8"))[0],
+                               "L20 无背书记录不被核销")
+                man.write_text("{bad-json", encoding="utf-8")
+                tc.assert_equal(cli([]), 2, "L21 取数失败仍 UNTESTED")
+                tc.assert_true(not holder.path.exists(), "L22 FAIL/UNTESTED 出口均释放锁")
+        tc.mark_passed()
+    except Exception as exc:
+        import traceback
+        tc.mark_failed(str(exc) + "\n" + traceback.format_exc())
+    return tc
+
+
 def test_failed_qa_slot_quarantined() -> RegressionTestCase:
     """用例135：终检 FAIL 且无交付背书时槽位成片移入 temp 隔离区（2026-11-11 复盘批）。
 
@@ -23209,10 +25889,32 @@ def test_failed_qa_slot_quarantined() -> RegressionTestCase:
     告警排在 postprocess 之后、postprocess 一失败即永不运行 ⇒ 成果目录里留着会被误认
     成已交付的 FAIL 片。本用例锁：只移动不删除、已登记不动、登记表读不动不动、
     UNTESTED 不动、重名不覆盖、移动失败不改变裁定、接线在终检 FAIL 分支。
+
+    2026-12-04 声学数据篇复盘 P3 扩三组（同用例并入，不另立编号——防的是同一个槽位对象）：
+      C 留痕可读性：`class`／`failing_dimensions` 分档（红项只落在命名维 ⇒ delivery_notes，
+        混入成片维 ⇒ film，`all` 不可退化成 `any`）＋证据截断（第 6 维那条实测 3295 字符，
+        内容＝`成果文件/交付说明_*.md` 全量枚举、现读 113 个命中、串长随项目数线性增长；
+        权威源是完工报告文件本身，留痕只片段＋指针。上限由 `QUARANTINE_EVIDENCE_MAX` 承载，
+        C8 靠 patch 常量随动证明它不是写死数字；短证据 C7 不得被改写）；
+      D 三方对账（隔离留痕 ↔ 槽位实物 ↔ 交付台账）逐形：从未隔离／manifest 读不动／两侧并存／
+        两落点无实物／仍在隔离区／无背书件占槽／sha256 失配／三方一致核销／二次幂等＝零写入／
+        旧形制归一／state 有留痕而 manifest 不在盘，返回值一律四态（D12）；
+      E 生效路径：对账接在 `step_completion_report` 的 `_record_delivery` **之前**（否则同一轮
+        仍会并存 VALIDATED 与 FAIL），`--release-quarantine` 真接 CLI，且对账与解除入口两处
+        源码均不得出现搬文件动作（槽位写入权按常设裁定只属成功链末端）。
+
+    变异 135-M1..M19 落点见 `mutation_matrices.json` 同名单元；三处**取证纪律**记在此处：
+      ① M10/M11/M12/M13/M14 各有一到两条相邻断言在摘腿后仍绿，原因写在该枚 note 里
+        （如 M13 把「台账无在册条目」降级成「sha 失配」时裁定仍是 FAIL）——为此 D6b 从泛指
+        「台账」收紧到「无在册条目」、D3 新增 D3c 点名「两侧并存」、D7b 改由 D8d 的实测值承载；
+      ② M16 摘掉接线时 E1b 若用 `str.index` 会抛 ValueError 让整用例以崩溃充数，故取 `find`
+        并把两侧位置读并进失败文案（§6：变异须让对位断言转红，不得以崩溃冒充）；
+      ③ M18/M19 是源码级守卫的对位枚：M18 走可达路径故行为腿 D8f 同红，M19 的
+        `release_quarantine` 在本用例只被 AST 读、不被调用，故只落 E3b 一条。
     """
     tc = RegressionTestCase(
         "failed_qa_slot_quarantined",
-        "验证终检 FAIL 无背书槽位片被隔离且四条保护边界成立"
+        "验证终检 FAIL 无背书槽位片被隔离、四条保护边界成立，及留痕分档与三方对账"
     )
     try:
         import ast
@@ -23319,6 +26021,673 @@ def test_failed_qa_slot_quarantined() -> RegressionTestCase:
         tc.assert_true("shutil.move" in m_src and "os.remove" not in m_src
                        and ".unlink(" not in m_src,
                        "B2 只移动不删除（隔离可还原）")
+
+        # ── C 命名类分档＋证据截断 / D 三方对账 / E 接线与射程 ──────────
+        # （2026-12-04 声学数据篇复盘 P3。缺陷形制：18:54 隔离 → 人工搬回 → 18:55 台账
+        #   VALIDATED，而 state 仍记 FAIL、manifest 仍称实物在隔离区；第三条 errors 实测
+        #   3295 字符＝`成果文件/交付说明_*.md` 全量枚举（现读 113 个命中），串长随项目数线性增长。）
+        import completion_audit_contract as audit_contract
+        import hashlib as _hashlib_c
+        import _gate_status as gs
+        NOTEDIM = audit_contract.DELIVERY_NOTES_CONSISTENCY
+        saved_reg2 = pr.DELIVERY_REGISTRY
+
+        def setup2(td, registry=None):
+            td = Path(td)
+            runner = PipelineRunner.__new__(PipelineRunner)
+            runner.temp_dir = td
+            runner.state = PipelineState(td / "pipeline_state.json")
+            slot = td / "slot"
+            slot.mkdir(exist_ok=True)
+            film = slot / "x.mp4"
+            film.write_bytes(b"MP4-CONTENT")
+            reg = td / "registry.json"
+            if registry is not None:
+                reg.write_text(json.dumps(registry, ensure_ascii=False), encoding="utf-8")
+            pr.DELIVERY_REGISTRY = reg
+            return runner, film, td
+
+        def mk_manifest(base, entry):
+            d = base / "_failed_qa"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "_quarantine_manifest.json").write_text(
+                json.dumps([entry], ensure_ascii=False), encoding="utf-8")
+            return d / "_quarantine_manifest.json"
+
+        SHA_X = _hashlib_c.sha256(b"MP4-CONTENT").hexdigest()
+        verdicts_c = []
+        try:
+            LONG = "未按推导名创建（应为 交付说明_x.md）：同层已存在 " + "、".join(
+                f"交付说明_p{i}.md" for i in range(120))
+            tc.assert_true(len(LONG) > pr.PipelineRunner.QUARANTINE_EVIDENCE_MAX,
+                           f"C0 夹具证据须长于上限才有意义（{len(LONG)} ≤ "
+                           f"{pr.PipelineRunner.QUARANTINE_EVIDENCE_MAX}）")
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(td)
+                rep = base / "report.json"
+                rep.write_text(json.dumps({
+                    "status": "FAILED", "validation_summary": {"failed_checks": 1},
+                    "audit": {"passed": False, "dimensions": {
+                        NOTEDIM: {"passed": False, "evidence": LONG},
+                        "gate_integrity": {"passed": True, "evidence": "ok"}}}},
+                    ensure_ascii=False), encoding="utf-8")
+                runner._quarantine_failed_completion_report(
+                    film, rep, reasons=["完工报告状态无法授予交付身份"])
+                ent = json.loads((base / "_failed_qa" / "_quarantine_manifest.json")
+                                 .read_text(encoding="utf-8"))[0]
+                tc.assert_equal(ent.get("class"), "delivery_notes",
+                                f"C1 红项只落在命名维 ⇒ 分档 delivery_notes：{ent.get('class')}")
+                tc.assert_equal(ent.get("failing_dimensions"), [NOTEDIM],
+                                f"C2 失败维清单入留痕：{ent.get('failing_dimensions')}")
+                joined = "\n".join(str(e) for e in ent.get("errors", []))
+                tc.assert_true(LONG not in joined,
+                               "C3 证据全文不得整段进留痕（旧形态 3295 字符即此）")
+                tc.assert_true("证据全文" in joined and rep.name in joined,
+                               f"C4 截断后须给出全文所在指针：{joined[:200]}")
+                tc.assert_true(any(len(x) <= pr.PipelineRunner.QUARANTINE_EVIDENCE_MAX + 120
+                                   for x in ent.get("errors", []) if NOTEDIM in str(x)),
+                               "C5 该维单条 errors 长度须被压到上限附近（线性膨胀已断）")
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(td)
+                rep = base / "report2.json"
+                rep.write_text(json.dumps({
+                    "status": "FAILED", "validation_summary": {"failed_checks": 2},
+                    "audit": {"passed": False, "dimensions": {
+                        NOTEDIM: {"passed": False, "evidence": "短证据逐字保留"},
+                        "gate_integrity": {"passed": False, "evidence": "缺 media_qa 结果"}}}},
+                    ensure_ascii=False), encoding="utf-8")
+                runner._quarantine_failed_completion_report(film, rep, reasons=[])
+                ent2 = json.loads((base / "_failed_qa" / "_quarantine_manifest.json")
+                                  .read_text(encoding="utf-8"))[0]
+                tc.assert_equal(ent2.get("class"), "film",
+                                f"C6 混入成片类红维 ⇒ 分档 film（不得被命名维稀释）："
+                                f"{ent2.get('class')}")
+                tc.assert_true(any("短证据逐字保留" in str(x) for x in ent2.get("errors", [])),
+                               "C7 未超上限的证据不得被改写（截断只治膨胀，不治短文本）")
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(td)
+                _lim = pr.PipelineRunner.QUARANTINE_EVIDENCE_MAX
+                try:
+                    pr.PipelineRunner.QUARANTINE_EVIDENCE_MAX = 10
+                    _brief = runner._brief_evidence("Z" * 40, "rep.json")
+                finally:
+                    pr.PipelineRunner.QUARANTINE_EVIDENCE_MAX = _lim
+                tc.assert_true(_brief.startswith("Z" * 10) and "证据全文 40 字符" in _brief,
+                               f"C8 上限由常量承载（patch 即随动；写死则本条不红）：{_brief[:60]}")
+
+            # D 组：三方对账逐形
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(td)
+                v, notes = runner._reconcile_slot_quarantine()
+                tc.assert_equal(v, gs.NOT_APPLICABLE, f"D1 从未隔离须 NOT_APPLICABLE：{v}")
+                tc.assert_true(notes, "D1b 无对象也要给出归因行")
+                verdicts_c.append(v)
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(td)
+                d = base / "_failed_qa"
+                d.mkdir()
+                (d / "_quarantine_manifest.json").write_text("{not json", encoding="utf-8")
+                v, notes = runner._reconcile_slot_quarantine()
+                tc.assert_equal(v, gs.UNTESTED, f"D2 manifest 读不动须 UNTESTED：{v}")
+                if not tc.assert_true("读不动" in "".join(notes),
+                                      "D2b 归因点名「读不动」（notes 自带随机 temp 名，不入 message "
+                                      "即无从两侧同形；原始归因只在失败时打 stderr）"):
+                    print(f"   [135-D2b-RAW] notes={notes}", file=sys.stderr, flush=True)
+                verdicts_c.append(v)
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(td)
+                held = base / "_failed_qa" / "x.mp4"
+                held.parent.mkdir(parents=True, exist_ok=True)
+                held.write_bytes(b"OTHER")            # 两份并存
+                mk_manifest(base, {"from": str(film), "to": str(held),
+                                   "bytes": 11, "verdict": "FAIL", "errors": [],
+                                   "at": "2026-12-04T18:54:01"})
+                v, notes = runner._reconcile_slot_quarantine()
+                ent = json.loads((base / "_failed_qa" / "_quarantine_manifest.json")
+                                 .read_text(encoding="utf-8"))[0]
+                tc.assert_equal(v, gs.FAIL, f"D3 槽位与隔离区两侧并存须 FAIL：{v}")
+                tc.assert_true("released" not in ent and ent["verdict"] == "FAIL",
+                               "D3b 并存形态不得核销（不猜哪份真）")
+                # 归因必须落在**本分支自己的语义**上。摘掉本分支后，代码继续往下走 sha 腿，
+                # 裁定同为 FAIL、留痕同样不核销——D3/D3b 双双绿着放行，只有点名"两侧并存"
+                # 这条腿会红。缺它即"根因合并"无人看见（135-M10 实证）。
+                tc.assert_true("两侧并存" in "".join(notes), f"D3c 并存形态须点名两侧：{notes}")
+                verdicts_c.append(v)
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(td)
+                ghost_slot = base / "gone_slot.mp4"
+                ghost_held = base / "_failed_qa" / "gone_held.mp4"
+                mk_manifest(base, {"from": str(ghost_slot), "to": str(ghost_held),
+                                   "bytes": 1, "verdict": "FAIL", "errors": [],
+                                   "at": "T"})
+                v, _ = runner._reconcile_slot_quarantine()
+                tc.assert_equal(v, gs.FAIL, f"D4 两个落点都无实物须 FAIL（不得读成已解除）：{v}")
+                verdicts_c.append(v)
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(td)
+                held = base / "_failed_qa" / "x.mp4"
+                held.parent.mkdir(parents=True, exist_ok=True)
+                held.write_bytes(b"MP4-CONTENT")
+                film.unlink()                          # 仍在隔离区
+                mk_manifest(base, {"from": str(film), "to": str(held),
+                                   "bytes": 11, "verdict": "FAIL", "errors": [], "at": "T"})
+                v, notes = runner._reconcile_slot_quarantine()
+                ent = json.loads((base / "_failed_qa" / "_quarantine_manifest.json")
+                                 .read_text(encoding="utf-8"))[0]
+                tc.assert_equal(v, gs.NOT_APPLICABLE, f"D5 留痕与实物一致 ⇒ 无需核销：{v}")
+                tc.assert_true("released" not in ent and held.exists() and not film.exists(),
+                               "D5b 对账不搬文件（片仍留在隔离区）")
+                verdicts_c.append(v)
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(td)        # 台账缺文件 = missing
+                held = base / "_failed_qa" / "x.mp4"
+                mk_manifest(base, {"from": str(film), "to": str(held),
+                                   "bytes": 11, "verdict": "FAIL", "errors": [], "at": "T"})
+                v, notes = runner._reconcile_slot_quarantine()
+                tc.assert_equal(v, gs.FAIL,
+                                f"D6 无背书件占槽不得核销（[ORPHAN-SLOT] 原形态）：{v}")
+                # 取"无在册条目"而非泛指的"台账"：sha 失配那条文案里同样含"台账"二字，
+                # 泛化断言会让"把无背书降级成 sha 失配"的变异（135-M9）假绿过关。
+                tc.assert_true("无在册条目" in "".join(notes), f"D6b 归因点名台账侧：{notes}")
+                verdicts_c.append(v)
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(
+                    td, {"deliveries": [{"video": "x.mp4", "sha256": "0" * 64,
+                                         "delivered_at": "T"}]})
+                held = base / "_failed_qa" / "x.mp4"
+                mk_manifest(base, {"from": str(film), "to": str(held),
+                                   "bytes": 11, "verdict": "FAIL", "errors": [], "at": "T"})
+                v, notes = runner._reconcile_slot_quarantine()
+                tc.assert_equal(v, gs.FAIL, f"D7 回槽件与台账 sha256 失配须 FAIL：{v}")
+                tc.assert_true("sha256" in "".join(notes), f"D7b 点名两侧取值：{notes}")
+                verdicts_c.append(v)
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(
+                    td, {"deliveries": [{"video": "x.mp4", "sha256": SHA_X,
+                                         "delivered_at": "2026-12-04T18:55:56"}]})
+                held_path = base / "_failed_qa" / "x.mp4"
+                entry = {"from": str(film), "to": str(held_path), "bytes": 11,
+                         "verdict": "FAIL", "errors": ["black screen"], "at": "T"}
+                man = mk_manifest(base, entry)
+                v, notes = runner._reconcile_slot_quarantine()
+                ent = json.loads(man.read_text(encoding="utf-8"))[0]
+                tc.assert_equal(v, gs.PASS, f"D8 三方一致须核销：{v} / {notes}")
+                tc.assert_equal(ent.get("verdict"), "RELEASED",
+                                f"D8b 当前态写在 verdict 上（旧形态停在 FAIL 即误导源）")
+                tc.assert_equal(ent.get("quarantine_verdict"), "FAIL",
+                                "D8c 原判据类别保留，核销不丢历史")
+                tc.assert_equal(ent.get("released", {}).get("sha256"), SHA_X,
+                                'D8d 核销证据＝实测 sha256（不是自述"已解除"）')
+                tc.assert_equal(runner.state.data.get("slot_quarantine"), ent,
+                                "D8e state 投影与 manifest 逐字段相等（单一权威源）")
+                tc.assert_true(film.exists() and not held_path.exists(),
+                               "D8f 核销不搬文件（实物保持在槽位）")
+                _bytes = man.read_bytes()
+                v2, _ = runner._reconcile_slot_quarantine()
+                tc.assert_equal(v2, gs.NOT_APPLICABLE, f"D9 二次对账须幂等：{v2}")
+                tc.assert_equal(man.read_bytes(), _bytes, "D9b 幂等＝零写入（字节不变）")
+                verdicts_c += [v, v2]
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(
+                    td, {"deliveries": [{"video": "x.mp4", "sha256": SHA_X}]})
+                held_path = base / "_failed_qa" / "x.mp4"
+                # 旧形制：released 在位而 verdict 仍写 FAIL（本工具首版实测造出的形态）
+                mk_manifest(base, {"from": str(film), "to": str(held_path), "bytes": 11,
+                                   "verdict": "FAIL", "errors": [], "at": "T",
+                                   "released": {"at": "T2", "sha256": SHA_X}})
+                runner.state.data["slot_quarantine"] = {"from": str(film),
+                                                        "verdict": "FAIL"}
+                runner.state.save()
+                v, _ = runner._reconcile_slot_quarantine()
+                ent = json.loads((base / "_failed_qa" / "_quarantine_manifest.json")
+                                 .read_text(encoding="utf-8"))[0]
+                tc.assert_equal(v, gs.PASS, f"D10 陈旧形制须被归一并报 PASS：{v}")
+                tc.assert_equal((ent.get("verdict"), ent.get("quarantine_verdict")),
+                                ("RELEASED", "FAIL"), "D10b 归一后 verdict/quarantine 分工正确")
+                tc.assert_equal(runner.state.data.get("slot_quarantine", {}).get("verdict"),
+                                "RELEASED", "D10c state 同步（同一份 state 不得并存互斥事实）")
+                verdicts_c.append(v)
+            with tempfile.TemporaryDirectory() as td:
+                runner, film, base = setup2(td)
+                runner.state.data["slot_quarantine"] = {"from": str(film), "to": "gone",
+                                                        "verdict": "FAIL"}
+                v, notes = runner._reconcile_slot_quarantine()
+                tc.assert_equal(v, gs.UNTESTED,
+                                f"D11 state 有留痕而 manifest 不在盘 ⇒ 无从核对：{v}")
+                if not tc.assert_true("不得读成已解除" in "".join(notes),
+                                      "D11b 归因点名「不得读成已解除」（notes 自带随机 temp 名，"
+                                      "不入 message 即无从两侧同形；原始归因只在失败时打 stderr）"):
+                    print(f"   [135-D11b-RAW] notes={notes}", file=sys.stderr, flush=True)
+                verdicts_c.append(v)
+            tc.assert_true(set(verdicts_c) <= {gs.PASS, gs.FAIL, gs.UNTESTED,
+                                               gs.NOT_APPLICABLE},
+                           f"D12 返回值一律取 `_gate_status` 四态，实得 {sorted(set(verdicts_c))}")
+        finally:
+            pr.DELIVERY_REGISTRY = saved_reg2
+
+        pr_src = (script_dir / "pipeline_runner.py").read_text(encoding="utf-8")
+        _tree = ast.parse(pr_src)
+
+        def _fn_src(name):
+            node = next((n for n in ast.walk(_tree)
+                         if isinstance(n, ast.FunctionDef) and n.name == name), None)
+            return ast.get_source_segment(pr_src, node) if node else ""
+
+        _cr = _fn_src("step_completion_report")
+        _merge = _fn_src("_merge_final_state")
+        # ── L1 生效路径：只判"可达"，不判"写在第几行"（2026-12-07 A1 重写）──
+        #   旧 L1/L1b 读的是 step_completion_report 源码里两个调用的字符位置：它只证明"作者
+        #   当时把那行写在前面"——行序不变而行为改掉时断言照绿，行为改对而行序顺手调整时
+        #   断言又假红。归并现在住 `_merge_final_state()`（两条出口共用），位置读数失去意义，
+        #   先后关系改由实物断言承载（L5j：登记那一轮之后 state 不再并存 passed 与 FAIL 留痕；
+        #   L5k/L5k2 核销依据与同形回写；L5l 核销期间实物不被搬动）。
+        tc.assert_true("_reconcile_slot_quarantine()" in _merge,
+                       "L1a 归并函数体真调用对账（方法在位但不被调＝A06 同族）")
+        tc.assert_equal(_cr.count("self._merge_final_state()"), 2,
+                        "L1b 成功出口与缓存出口两条都须归并（漏缓存＝矛盾状态被缓存永久冻结）")
+
+        # ── L2..L10 真实生命周期：跑真身，桩的只有"报告子进程"这一外部边界 ──
+        #   真实执行面：step_completion_report 的各分支、_publish_delivery_candidate（含
+        #   enhance._commit_delivery_slot 那次 os.replace）、_artifact_identity 前后对撞、
+        #   _rebind_report_to_slot、_record_delivery、_reconcile_slot_quarantine、
+        #   _retract_published_slot、acceptance.technical_evidence_usable。
+        #   报告命令是声明的外部边界替身：它只把"被测件的实测 sha256 + 结构合法的六维"写进
+        #   报告，不提供任何裁定力——审计本身的判据住在 delivery_audit_fixture_verdict /
+        #   product_state_consistency_three_legs / 用例97，不得用"报告返回合成 PASS"顶替。
+        import contextlib as _ctl
+        import io as _io
+        import hashlib as _hashlib
+        import completion_audit_contract as _cac
+        import _script_env as _sea
+        import enhance_video_audio as _eva3
+        saved_registry3, saved_out3 = pr.DELIVERY_REGISTRY, pr.OUTPUT_DIR
+
+        def _sha3(b):
+            return b if isinstance(b, bytes) else Path(b).read_bytes()
+
+        def _digest(p):
+            return _hashlib.sha256(_sha3(p)).hexdigest()
+
+        try:
+            with tempfile.TemporaryDirectory() as td3:
+                b3 = Path(td3)
+                out3 = b3 / "成果文件" / "视频"
+                (out3).mkdir(parents=True)
+                (b3 / "成果文件" / "字幕").mkdir(parents=True, exist_ok=True)
+                tp3 = b3 / "temp"
+                tp3.mkdir()
+                reg3 = b3 / "交付登记.json"
+                pr.DELIVERY_REGISTRY, pr.OUTPUT_DIR = reg3, out3
+                notes3 = b3 / "成果文件" / "交付说明_恢复夹具.md"
+                runs3 = []
+
+                def mk_runner3(name):
+                    """按 config 声明的交付目标造一个真身 runner（只桩外部边界与指纹）。"""
+                    slot = out3 / f"{name}.mp4"
+                    cand = _sea.delivery_candidate_path(tp3, slot.name)
+                    r = PipelineRunner.__new__(PipelineRunner)
+                    r.state = PipelineState(tp3 / f"state_{name}.json")
+                    r.temp_dir, r.output_file = tp3, slot
+                    r.html_project = name
+                    r.config_path = b3 / "cfg.json"
+                    r.config = {"paths": {"video_name": slot.name}}
+                    r.tts_enabled = r.force = r.quick_fix = False
+                    r.acceptance_mode = "production"
+                    r.governance_evidence_dir = None
+                    r.business_acceptance_file = None
+                    r.acceptance_status = None
+                    r._run_started_at = None
+                    r.srt_path = b3 / "成果文件" / "字幕" / f"{name}.srt"
+                    r._delivery_paths = lambda: (slot, r.srt_path)
+                    r._probe_duration = lambda p: 12.0
+                    r._fingerprint = lambda step: "stable"
+                    r._render_metrics = lambda: {"delivery_round_attempts": 0}
+                    # setdefault 而非整表赋值：同一 state 文件被第二轮 mk_runner3 复用
+                    # （L6 缓存轮）时，整表重置会抹掉上一轮 step_completion_report 写下的
+                    # passed 记录，把"缓存未命中"伪装成生产行为。
+                    _st3 = r.state.data.setdefault("steps", {})
+                    for _s3 in ("preflight", "tts", "timeline", "render", "verify",
+                                "visual_check", "postprocess"):
+                        _st3.setdefault(_s3, {"status": "passed"})
+                    r.candidate_path, r.slot_path = cand, slot
+
+                    def _flg(_c, _n):
+                        # 取不到的开关记成 "<未下发>" 而不是抛 ValueError：改前负例整件回退时
+                        # 旧 cmd 里没有 `--delivery-target`，让桩崩掉只会得到"跑不完"，
+                        # 而记成哨兵值后 L4b 的比较本身仍会落红（正例侧期望值未放宽）。
+                        return _c[_c.index(_n) + 1] if _n in _c else "<未下发>"
+
+                    def _run(cmd, cwd, desc):
+                        measured = Path(_flg(cmd, "--video-file"))
+                        target = Path(_flg(cmd, "--delivery-target"))
+                        runs3.append({"project": name, "measured": str(measured),
+                                      "target": str(target),
+                                      "notes_present": notes3.exists()})
+                        dump_report3(measured, name == "恢复夹具" and not notes3.exists(), name)
+                        return 0
+
+                    r._run = _run
+                    return r
+
+                def dump_report3(measured, notes_red, project="恢复夹具"):
+                    p = Path(measured)
+                    node = {"path": str(p), "size_bytes": p.stat().st_size,
+                            "modified_at": datetime.fromtimestamp(
+                                p.stat().st_mtime).isoformat(), "sha256": _digest(p)}
+                    dims = {k: {"passed": not (notes_red and
+                                               k == _cac.DELIVERY_NOTES_CONSISTENCY),
+                                "evidence": "定向夹具：实物 sha 由被测件实测"}
+                            for k in _cac.AUDIT_DIMENSIONS}
+                    (tp3 / "completion_report.json").write_text(json.dumps(
+                        {"project_name": project,
+                         "status": "VALIDATED_WITH_ISSUES" if notes_red else "VALIDATED",
+                         "validation_summary": {"failed_checks": 1 if notes_red else 0},
+                         "audit": {"passed": not notes_red, "dimensions": dims},
+                         "data_sources": {"video_file": node}},
+                        ensure_ascii=False), encoding="utf-8")
+
+                # L2 后处理只封存候选：封存动作仍走槽位唯一写入点（同一函数、同一 marker）
+                r3 = mk_runner3("恢复夹具")
+                c3, s3 = r3.candidate_path, r3.slot_path
+                work3 = tp3 / "混音产物.mp4"      # 生产形制：temp 产物与落点是两个对象
+                work3.write_bytes(b"CANDIDATE-MEDIA-FOR-A1")
+                c3.parent.mkdir(parents=True, exist_ok=True)
+                tc.assert_true(_eva3._commit_delivery_slot(work3, c3, tp3, stage="candidate"),
+                               "L2a 候选封存成功且仍由唯一写入点落笔（未新增旁路搬片入口）")
+                tc.assert_equal(_digest(c3), _hashlib.sha256(b"CANDIDATE-MEDIA-FOR-A1").hexdigest(),
+                                "L2a2 封存只是同卷改名，字节须与 postprocess 产物逐位相同")
+                c3_sha = _digest(c3)
+                _mk3 = json.loads((tp3 / _sea.DELIVERY_COMMIT_MARKER)
+                                  .read_text(encoding="utf-8"))
+                tc.assert_equal(_mk3.get("stage"), "candidate",
+                                "L2b marker 记录阶段：生成/封存与发布是两个事实")
+                tc.assert_true(_mk3.get("sealed_at"),
+                                "L2c 封存时刻单独成字段（延后发布不得把它覆盖掉）")
+
+                # L2w 封存接线的行为面：真实跑 `step_postprocess`，只桩外部边界（enhance 子
+                #   进程）与上下游判定。旧形制没有这条腿——"runner 有没有把封存意图传给
+                #   enhance"只能靠读源码行序证明，而把 `cmd.append("--stage-candidate")`
+                #   挪进死分支同样满足行序断言（A06 同族的另一种形态）。
+                _pw = mk_runner3("封存接线夹具")
+                _pw.state.data["steps"].pop("postprocess", None)   # 未 passed，才不会被缓存跳过
+                _pw._delivery_slot_guard = lambda _s: True
+                _pw._duration_consistency_ok = lambda: True
+                _pw._merge_verification_file = lambda *a, **k: None
+                _pw._final_media_qa = lambda: True
+                _pcmds = []
+                _pw._run = lambda cmd, **k: (_pcmds.append(list(cmd)), 0)[1]
+                with _ctl.redirect_stdout(_io.StringIO()):
+                    _pw_ok = _pw.step_postprocess()
+                _pc = _pcmds[0] if _pcmds else []
+                tc.assert_true(_pw_ok and len(_pcmds) == 1,
+                               f"L2w postprocess 真实跑到末端（只调一次 enhance）："
+                               f"{[c[1] for c in _pcmds]}")
+                tc.assert_true("--stage-candidate" in _pc,
+                               "L2w2 封存意图随命令下发（不传即 enhance 自行落槽＝旧缺陷复活）")
+                tc.assert_true(not _pw.slot_path.exists(),
+                               "L2w3 后处理结束时交付槽位仍空——落槽权归 completion_report 末端")
+
+                # L3 缺资料首轮：红项照常阻断，但合格媒体原地保留（既不入成果目录也不被搬走）
+                with _ctl.redirect_stdout(_io.StringIO()):
+                    first3 = r3.step_completion_report()
+                tc.assert_true(not first3,
+                               "L3 缺交付说明时本轮不宣称交付（判据未被放宽）")
+                tc.assert_true(c3.exists() and not s3.exists(),
+                               "L3b 红项轮候选件原地保留：无人工搬片、无二次副本")
+                tc.assert_true(not reg3.exists(),
+                               "L3c 红项轮无交付身份 ⇒ 台账不得出现条目")
+                tc.assert_equal(runs3[0]["measured"], str(c3),
+                                "L4 报告量的是被测候选件，不是配置声明的交付目标")
+                tc.assert_equal(runs3[0]["target"], str(s3),
+                                "L4b 被测位置与交付目标分列传入（命名/说明按目标推导）")
+                tc.assert_equal(r3.state.data.get("delivery_candidate", {})
+                                .get("publishable"), True,
+                                "L4c 文档红项不改媒体可发布性（两桶判据不互写）")
+
+                # L5 补齐资料 → 恢复轮：媒体零重跑，发布/改挂/登记/归并同轮闭合
+                #   恢复轮先把 A1 原问题的形制复现一遍（2026-12-07 第 2 轮）：上一轮成片被
+                #   移进 `_failed_qa/`、根因消除后无人对账，state 与 manifest 双双停在 FAIL。
+                #   缺这一枚种子时 L5j 恒真（它只判"两者不并存"，而夹具里本就没有 FAIL 留痕）
+                #   ——135-M16 首版只落 L1a 正是这个原因，不是行为腿本身成立。
+                #   播种对象取**另一件已登记成片** stale3，不取本轮被测件 s3（第 3 轮改）：
+                #   核销要真实走完 release 分支才算证据，但把被测件放进该分支后，任何"核销顺手
+                #   搬文件"的变异（135-M18）会把 s3 一起搬走，L5/L6/L12 三族连带落红——两腿共用
+                #   一件实物即判据互相污染，拆夹具而不是放宽 expect。
+                _qdir3 = tp3 / "_failed_qa"
+                _qdir3.mkdir(exist_ok=True)
+                stale3 = s3.parent / "上一版已交付成片.mp4"
+                stale3.parent.mkdir(parents=True, exist_ok=True)
+                stale3.write_bytes(b"STALE-QUARANTINED-MASTER")
+                _stale_sha = _digest(stale3)
+                r3._record_delivery(stale3, None, "VALIDATED")   # 台账在册且 sha 与实物逐字一致
+                _held3 = _qdir3 / stale3.name      # 隔离区实物**不创建**：实物已被人工移回槽位
+                _manifest3 = _qdir3 / "_quarantine_manifest.json"
+                _manifest3.write_text(json.dumps(
+                    [{"from": str(stale3), "to": str(_held3), "verdict": "FAIL",
+                      "bytes": len(b"STALE-QUARANTINED-MASTER"),
+                      "at": "2026-12-07T00:00:00"}], ensure_ascii=False), encoding="utf-8")
+                r3.state.data["slot_quarantine"] = {"from": str(stale3), "to": str(_held3),
+                                                    "verdict": "FAIL"}
+                notes3.write_text("## 基本信息\n\n恢复夹具定向夹具\n", encoding="utf-8")
+                _media_before = (str(c3.exists()), str(s3.exists()))
+                with _ctl.redirect_stdout(_io.StringIO()):
+                    second3 = r3.step_completion_report()
+                tc.assert_true(second3, "L5 补齐资料后同一候选件即可完成交付（零重跑）")
+                tc.assert_equal(len([x for x in runs3 if x["project"] == "恢复夹具"]), 2, "L5a 恢复轮只重出报告，媒体步骤未被再次调用")
+                tc.assert_true(s3.exists() and not c3.exists(),
+                               "L5b 发布＝同一次原子改名：候选位不留第二份副本")
+                tc.assert_equal(_digest(s3), c3_sha,
+                                "L5c 发布前后同一实物（sha256 逐字相等，未换件）")
+                _pub3 = r3.state.data.get("delivery_published") or {}
+                tc.assert_equal(_pub3.get("identity_matched"), True,
+                                "L5d 发布登记写出身份核对结果，而不是只自述已发布")
+                tc.assert_true(_pub3.get("sealed_at") and _pub3.get("published_at"),
+                                "L5e 封存时刻与发布时刻同表并存，供两类检查各取所需")
+                _node3 = json.loads((tp3 / "completion_report.json")
+                                    .read_text(encoding="utf-8")
+                                    )["data_sources"]["video_file"]
+                tc.assert_equal(_node3["path"], str(s3.resolve()),
+                                "L5f 资格成立且身份核对通过后，报告交付路径才改挂槽位")
+                tc.assert_equal(_node3.get("measured_from"), str(c3.resolve()),
+                                "L5g 改挂后仍保留测量来源，结论可追溯到那份实物")
+                tc.assert_equal(_node3["sha256"], c3_sha,
+                                "L5h 改挂不改结论所属实物：报告 sha 仍是被测件实测值")
+                _ent3 = r3._registry_entry(s3.name)
+                tc.assert_true(bool(_ent3) and _ent3.get("sha256") == c3_sha,
+                               "L5i 台账条目绑定发布后的实物 sha（候选与交付对象身份连接成立）")
+                _cr_state = r3.state.data.get("steps", {}).get("completion_report", {})
+                _sq3 = r3.state.data.get("slot_quarantine") or {}
+                tc.assert_true(not (_cr_state.get("status") == "passed"
+                                    and _sq3.get("verdict") == "FAIL"),
+                               "L5j 归并排在登记之后：同一份 state 不再并存 passed 与 FAIL 隔离留痕")
+                _man3 = json.loads(_manifest3.read_text(encoding="utf-8"))
+                tc.assert_equal((_man3[-1].get("verdict"),
+                                 (_man3[-1].get("released") or {}).get("sha256")),
+                                ("RELEASED", _stale_sha),
+                                "L5k 核销依据是「回槽件实测 sha 与台账逐字一致」，不是把留痕写成常量")
+                tc.assert_equal(r3.state.data.get("slot_quarantine", {}).get("verdict"),
+                                "RELEASED",
+                                "L5k2 state 与 manifest 同形（陈旧投影按实物回写，不是就地清空）")
+                tc.assert_true(stale3.exists() and _digest(stale3) == _stale_sha
+                               and not _held3.exists(),
+                               "L5l 核销只改留痕，不得获得槽位写入权（实物不搬、字节不改）")
+
+                # L6 缓存轮：不重跑报告、不重复搬移、不新增登记，交付态仍可读出
+                _buf6 = _io.StringIO()
+                _cache_calls = []
+                with _ctl.redirect_stdout(_buf6):
+                    r3_cached = mk_runner3("恢复夹具")
+                    # 调用记录先落列表再断言（2026-12-07）：把 assert 塞进桩函数体只在
+                    # "桩被调到"时才产生证据，缓存正确时该腿根本不落账＝恒真废腿。
+                    r3_cached._run = lambda *a, **k: (_cache_calls.append(a), 0)[1]
+                    third3 = r3_cached.step_completion_report()
+                _t6 = _buf6.getvalue()
+                # 读数面只留标记名，不留整行原文（2026-12-07）：整行含 `passed at <时刻>`，
+                # 使断言消息把墙钟时间写进序列指纹——源面/副本面同一条断言必然不同形，
+                # 隔离副本的序列对撞门因此永远判红（判据本身没坏，是取证面自造噪声）。
+                _cache_leg = " ".join(t for t in
+                                      ("[CACHED]", "[CHANGED]", "[STALE]", "[FP-MISS]",
+                                       "BLOCKED") if t in _t6) or "无标记"
+                tc.assert_equal(_cache_calls, [],
+                                f"L6a 缓存命中不得重跑报告命令：重跑 {len(_cache_calls)} 次")
+                tc.assert_true(third3,
+                               f"L6 恢复成功后重跑仍判已交付（不得停留于隔离态）：{_cache_leg}")
+                tc.assert_true(s3.exists() and not c3.exists(),
+                                "L6c 缓存出口不重复搬移实物")
+                _entries3 = [e for e in json.loads(reg3.read_text(encoding="utf-8"))
+                             ["deliveries"] if isinstance(e, dict)
+                             and e.get("video") == s3.name and e.get("project") == "恢复夹具"]
+                tc.assert_equal(len(_entries3), 1, "L6d 缓存出口不新增重复登记")
+
+                # L7 身份腿：报告记录的不是发布件 ⇒ 拒绝改挂；被拒时报告字节不变
+                r7 = mk_runner3("篡改夹具")
+                c7, s7 = r7.candidate_path, r7.slot_path
+                c7.parent.mkdir(parents=True, exist_ok=True)
+                c7.write_bytes(b"TAMPER-ME")
+                _pub7 = {"output": str(s7.resolve()), "measured_from": str(c7.resolve()),
+                         "sha256_after_publish": _digest(c7),
+                         "sha256_before_publish": _digest(c7),
+                         "bytes_before_publish": c7.stat().st_size,
+                         "bytes_after_publish": c7.stat().st_size,
+                         "identity_matched": True, "sealed_at": "T", "published_at": "T2"}
+                dump_report3(c7, False, "篡改夹具")
+                _rep7 = tp3 / "completion_report.json"
+                _tampered = json.loads(_rep7.read_text(encoding="utf-8"))
+                _tampered["data_sources"]["video_file"]["sha256"] = "0" * 64
+                _rep7.write_text(json.dumps(_tampered, ensure_ascii=False), encoding="utf-8")
+                rb7, why7 = r7._rebind_report_to_slot(_rep7, _pub7)
+                tc.assert_true(not rb7,
+                               f"L7a 报告 sha 与发布件不符即拒绝改挂（一份对象的 PASS 不得套另一份）：{why7}")
+                tc.assert_true("拒绝" in why7,
+                               f"L7b 归因须点名拒绝动作：{why7}")
+                tc.assert_equal(json.loads(_rep7.read_text(encoding="utf-8"))
+                                ["data_sources"]["video_file"]["path"], str(c7),
+                                "L7c 被拒的改挂不写坏报告（原路径原样保留）")
+                ok7, pub7, _ = r7._publish_delivery_candidate()
+                tc.assert_true(ok7 and s7.exists() and not c7.exists(),
+                               "L7d 夹具前置成立：本枚真实执行了发布动作，L7a 不是纯函数单测")
+                rt7, _ = r7._retract_published_slot(s7, c7)
+                tc.assert_true(rt7 and c7.exists() and not s7.exists()
+                               and _digest(c7) == _digest(b"TAMPER-ME"),
+                               "L7e 撤销发布只退回候选位：不删件、不改字节")
+
+                # L8 媒体红项与文档红项分桶：真实媒体失败仍阻断发布
+                r7.state.data["delivery_candidate"] = {"publishable": False,
+                                                       "reason": "black screen"}
+                ok8, _p8, why8 = r7._publish_delivery_candidate()
+                tc.assert_true(not ok8 and "文档修复" in why8,
+                               f"L8 发布点拒绝带媒体红项的候选件（修复不得以文档问题名义绕过媒体判据）：{why8}")
+                tc.assert_true(not s7.exists(), "L8b 被拒的发布不得留下槽位件")
+
+                # L9 收尾写失败：撤销本轮发布，槽位不留无背书件，台账不被污染
+                r9 = mk_runner3("登记失败夹具")
+                c9, s9 = r9.candidate_path, r9.slot_path
+                c9.parent.mkdir(parents=True, exist_ok=True)
+                c9.write_bytes(b"REG-FAIL")
+                r9.state.data["delivery_candidate"] = {"publishable": True}
+                _reg_bytes = reg3.read_bytes() if reg3.exists() else None
+
+                def _boom9(*a, **k):
+                    raise RuntimeError("synthetic registry write failure")
+
+                r9._record_delivery = _boom9
+                with _ctl.redirect_stdout(_io.StringIO()):
+                    failed9 = r9.step_completion_report()
+                tc.assert_true(not failed9, "L9a 登记写失败本轮不宣称交付")
+                tc.assert_true(not s9.exists() and c9.exists(),
+                               "L9b 登记写失败即撤销发布：候选件在位可继续修复，槽位不留无背书件")
+                tc.assert_true("delivery_published" not in r9.state.data,
+                               "L9c 撤销发布同轮清除发布留痕（状态不得继续声称已发布）")
+                tc.assert_equal(reg3.read_bytes() if reg3.exists() else None, _reg_bytes,
+                                "L9d 失败的收尾不改动既有台账字节")
+
+                # L10 已交付保护未被削弱：在册成片的槽位不被本轮覆盖
+                r10 = mk_runner3("已交付夹具")
+                c10, s10 = r10.candidate_path, r10.slot_path
+                c10.parent.mkdir(parents=True, exist_ok=True)
+                c10.write_bytes(b"NEW-ATTEMPT")
+                s10.write_bytes(b"DELIVERED-ONCE")
+                dump_registry10 = {"deliveries": [{"video": s10.name, "project": "已交付夹具",
+                                                  "sha256": _digest(s10), "bytes": 14,
+                                                  "delivered_at": "2026-12-01T10:00:00"}]}
+                reg3.write_text(json.dumps(dump_registry10, ensure_ascii=False),
+                                encoding="utf-8")
+                ok10, _pub10, why10 = r10._publish_delivery_candidate()
+                tc.assert_true(not ok10 and "在册" in why10,
+                               f"L10 同名成片已在台账在册 ⇒ 发布点自身拒绝，不等上游 guard：{why10}")
+                tc.assert_true(s10.read_bytes() == b"DELIVERED-ONCE" and c10.exists(),
+                               "L10b 已交付成片字节不变、候选件原地保留（第三处写入时机同样受保护）")
+
+                # L11 改挂被拒 ⇒ 撤销发布这条**接线**真的被执行（135-M23 首版暴露的空跑）：
+                #   L7e 只单测 `_retract_published_slot()` 本身，把成功链里"rebind 被拒 ⇒
+                #   retract"那一次调用摘掉，L7e 读数不变＝撤销动作在链路上无人证明。此处只
+                #   注入拒绝结论（身份核对的真实判定由 L7a/L7b 承载），发布/撤销/清痕/台账
+                #   全部跑真身。
+                r11 = mk_runner3("改挂拒绝夹具")
+                c11, s11 = r11.candidate_path, r11.slot_path
+                c11.parent.mkdir(parents=True, exist_ok=True)
+                c11.write_bytes(b"REBIND-REFUSED")
+                r11.state.data["delivery_candidate"] = {"publishable": True}
+                r11._rebind_report_to_slot = lambda *_a, **_k: (
+                    False, "定向夹具：报告实物与发布件不符，拒绝改挂")
+                with _ctl.redirect_stdout(_io.StringIO()):
+                    refused11 = r11.step_completion_report()
+                tc.assert_true(not refused11, "L11a 改挂被拒即本轮不宣称交付")
+                tc.assert_true(not s11.exists() and c11.exists(),
+                               "L11b 拒绝改挂的链路真的执行了撤销：槽位不留无背书件、候选位可继续修")
+                tc.assert_true("delivery_published" not in r11.state.data,
+                               "L11c 撤销发布同轮清除发布留痕（状态不得继续声称已发布）")
+                tc.assert_true(not r11._registry_entry(s11.name),
+                               "L11d 被拒的一轮不得留下台账条目")
+
+                # L12 状态落盘丢失后的自收敛（授权书第 6 项"状态写失败"）：登记已成、
+                #   state 未落盘，下一轮不得要求人工搬片——候选已并入槽位，据槽位量即闭环。
+                #   取数面是"从磁盘重读的 state"，不是内存态，否则丢盘本身没发生。
+                r12 = mk_runner3("状态丢失夹具")
+                c12, s12 = r12.candidate_path, r12.slot_path
+                c12.parent.mkdir(parents=True, exist_ok=True)
+                c12.write_bytes(b"STATE-LOST")
+                r12.state.data["delivery_candidate"] = {"publishable": True}
+                r12.state.save()                      # 上游步记录先落盘，只丢收尾那一笔
+                _save12 = r12.state.save
+                r12.state.save = lambda: None
+                with _ctl.redirect_stdout(_io.StringIO()):
+                    lost12 = r12.step_completion_report()
+                r12.state.save = _save12
+                tc.assert_true(lost12 and s12.exists() and not c12.exists(),
+                               "L12a 收尾写盘丢失不改变已成立的发布与登记事实")
+                _sha12 = _digest(s12)
+                tc.assert_true(r12._registry_entry(s12.name),
+                               "L12b 该轮台账条目已写下（恢复的依据是台账不是内存）")
+                r12b = mk_runner3("状态丢失夹具")     # 重新从磁盘读 state
+                tc.assert_true(not r12b._can_skip("completion_report"),
+                               "L12c 下一轮不被旧状态误判为已完成（该步真的重跑）")
+                with _ctl.redirect_stdout(_io.StringIO()):
+                    recov12 = r12b.step_completion_report()
+                _entries12 = [e for e in json.loads(reg3.read_text(encoding="utf-8"))
+                              ["deliveries"] if isinstance(e, dict)
+                              and e.get("video") == s12.name]
+                tc.assert_true(recov12,
+                               f"L12d 恢复轮无需人工搬片即判已交付（登记 {len(_entries12)} 条）")
+                tc.assert_equal(len(_entries12), 1,
+                                "L12e 恢复轮不新增重复台账条目：同一实物只有一条交付身份")
+                tc.assert_true(s12.exists() and not c12.exists() and _digest(s12) == _sha12,
+                               "L12f 恢复轮不二次搬移也不改字节（据槽位量，非重新生产）")
+        finally:
+            pr.DELIVERY_REGISTRY, pr.OUTPUT_DIR = saved_registry3, saved_out3
+        _main = _fn_src("main")
+        tc.assert_true("args.release_quarantine" in _main
+                       and "runner.release_quarantine()" in _main,
+                       "E2 显式解除入口须真接 CLI（只有方法体＝没人能触发）")
+        for _fn, _tag in (("_reconcile_slot_quarantine", "E3"),
+                          ("release_quarantine", "E3b")):
+            _s = _fn_src(_fn)
+            tc.assert_true(_s and not any(k in _s for k in
+                                          ("shutil.move", "os.replace", ".unlink(")),
+                           f"{_tag} 对账与解除入口都不得搬文件（槽位写入权只属成功链末端）")
+        tc.assert_true("QUARANTINE_EVIDENCE_MAX" in _fn_src("_brief_evidence")
+                       and "self._brief_evidence(" in _fn_src("_quarantine_failed_completion_report"),
+                       "E4 阈值须由类常量承载（改常量即随动），且调用点实名生成点（自拼文案＝双源）")
         tc.mark_passed()
     except Exception as e:
         import traceback
@@ -23548,6 +26917,1577 @@ def test_visual_form_declaration_collision() -> RegressionTestCase:
     return tc
 
 
+def test_a3_cue_intent_evidence_and_match_contract() -> RegressionTestCase:
+    """A3 合同：动作语义、证据等级、闭合对账、时间表达归属与匹配单源。"""
+    tc = RegressionTestCase(
+        "a3_cue_intent_evidence_and_match_contract",
+        "验证 data-cue-action 三动作、F3 证据等级、R3 声明/写盘/重放闭合、F5 cueAt 归属与 data-cue-match 单源")
+    try:
+        import contextlib
+        import io
+        import json
+        import re
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        script_dir = Path(__file__).parent
+        if str(script_dir) not in sys.path:
+            sys.path.insert(0, str(script_dir))
+        import cue_resolve as cr
+        import instant_preview as ip
+        import preflight_check as pf
+        import scene_patch_render as sp
+        import _gate_status as gs
+
+        def _clean_path(value, root):
+            text = str(value)
+            root_s = str(root)
+            for cand in (root_s, root_s.replace("\\", "\\\\"),
+                         Path(root_s).as_posix()):
+                text = text.replace(cand, "<TMP>")
+            return text
+
+        # ── F3：匹配证据等级 ──
+        seg = [{"text": "好词", "rel_start": 0.5, "rel_end": 2.0}]
+        r_word = cr.resolve_cue("词", norm="好词",
+                                chars=[[1.0, 1.4, 1], [2.0, 2.4, 1]], sentences=seg)
+        tc.assert_equal((r_word["anchor"], r_word["evidence"], r_word["t"]),
+                        ("char", "word_char", 2.0),
+                        "F3-A1 唯一词级实测证据等级 word_char")
+        r_amb = cr.resolve_cue("词", norm="词词",
+                               chars=[[1.0, 1.4, 1], [2.0, 2.4, 1]],
+                               sentences=[{"text": "词词", "rel_start": 1.0, "rel_end": 2.6}])
+        tc.assert_equal((r_amb["evidence"], r_amb["occurrences"], r_amb["anchor"]),
+                        ("word_char_ambiguous", 2, "char"),
+                        "F3-A2 短语多次出现标 word_char_ambiguous，不冒充唯一词级实测")
+        r_down = cr.resolve_cue("词", norm="好词",
+                                chars=[[1.0, 1.4, 1], [2.0, 2.4, 0]], sentences=seg)
+        tc.assert_equal((r_down["anchor"], r_down["evidence"], r_down["t"],
+                         r_down["matched_ratio"]),
+                        ("sentence", "sentence_downgraded", 0.5, 0.0),
+                        "F3-A3 插值字符降级为句级并标 sentence_downgraded")
+        r_legacy = cr.resolve_cue("词", norm=None, chars=None, sentences=seg)
+        tc.assert_equal((r_legacy["status"], r_legacy["anchor"], r_legacy["evidence"]),
+                        (cr.NOT_APPLICABLE, "sentence", "sentence_legacy"),
+                        "F3-A4 旧记录句级锚点标 sentence_legacy（与实测/降级分列）")
+        r_miss = cr.resolve_cue("无", norm="好词",
+                                chars=[[1.0, 1.4, 1], [2.0, 2.4, 1]], sentences=seg)
+        tc.assert_equal((r_miss["status"], r_miss["evidence"]), (cr.FAIL, "none"),
+                        "F3-A5 词不在流里仍 FAIL 且证据等级 none")
+        tc.assert_true("证据等级=sentence_downgraded" in cr.format_cue_line(r_down)
+                       and "证据等级=sentence_legacy" in cr.format_cue_line(r_legacy),
+                       "F3-A6 报告行显式打印证据等级，降级不读成词级实测")
+        census_ev = cr.format_resolved_census_lines([("s1", "词", r_down)])
+        tc.assert_true(any("降档 s1「词」" in x and "证据等级=sentence_downgraded" in x
+                           for x in census_ev),
+                       f"F3-A7 同源普查行携带降档证据等级：{census_ev}")
+
+        # ── F4：动作前置校验（preflight）──
+        def _pf_run(html_text, cfg_obj):
+            with tempfile.TemporaryDirectory() as td:
+                hp = Path(td) / "index.html"
+                hp.write_text(html_text, encoding="utf-8")
+                rr = pf.PreflightResult(mode="render")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    pf.check_cue_declarations(hp, cfg_obj, rr)
+                return list(rr.errors), list(rr.warnings), rr.passed
+
+        cfg_word = {"scenes": [{"scene_id": "s1", "narration": "词词词"}]}
+        for act in ("present", "reveal", "emphasis"):
+            errs, _warns, passed = _pf_run(
+                f'<div data-scene-id="s1"><span data-cue-at="词" '
+                f'data-cue-action="{act}">x</span></div>', cfg_word)
+            tc.assert_true(passed and not errs,
+                           f"F4-A-{act} data-cue-action={act} 为支持动作，预检通过：{errs}")
+        errs, _warns, passed = _pf_run(
+            '<div data-scene-id="s1"><span data-cue-at="词" '
+            'data-cue-action="glow">x</span></div>', cfg_word)
+        tc.assert_true(not passed and any("data-cue-action" in e for e in errs),
+                       f"F4-A4 未知动作预检 ERROR 并点名：{errs}")
+        errs, _warns, passed = _pf_run(
+            '<div data-scene-id="s1"><span data-cue-at="减振垫" '
+            'data-cue-match="加减" data-cue-action="present">x</span></div>',
+            {"scenes": [{"scene_id": "s1", "narration": "棉腔加减"}]})
+        tc.assert_true(passed and not errs,
+                       f"F4-A5 业务概念与匹配片段分离，旁白按匹配片段校验：{errs}")
+        errs, _warns, passed = _pf_run(
+            '<div data-scene-id="s1"><span data-cue-at="减振垫" '
+            'data-cue-match="不存在">x</span></div>',
+            {"scenes": [{"scene_id": "s1", "narration": "棉腔加减"}]})
+        tc.assert_true(not passed and any("匹配片段" in e for e in errs),
+                       f"F4-A6 匹配片段不在旁白 ERROR 且点名片段：{errs}")
+        errs, _warns, passed = _pf_run(
+            '<div data-scene-id="s1"><span data-cue-at="词" '
+            'data-cue-match=" ">x</span></div>', cfg_word)
+        tc.assert_true(not passed and any("没有发音字符" in e for e in errs),
+                       f"F4-A7 匹配片段归一为空 ERROR：{errs}")
+
+        # ── F4：Python 裁定面三动作四态 ──
+        rules, why = ip.load_cue_reveal_rules()
+        tc.assert_true(rules is not None and why is None, f"F4-B0 阈值可读：{why}")
+        if rules is None:
+            raise RuntimeError("cue_reveal_sync rules missing")
+
+        def _n(cue="词", **kw):
+            key = kw.pop("key", f"s1:{cue}")
+            node = {"scene": "s1", "cue": cue, "key": key, "selector": "#x",
+                    "status": "PASS", "reason": "", "cue_at": 2.0,
+                    "pre_at": 1.85, "post_at": 2.35,
+                    "pre_opacity": 0.0, "post_opacity": 1.0,
+                    "pre_area": 0.0, "post_area": 100.0,
+                    "pre_css_visible": False, "post_css_visible": True,
+                    "pre_visible": False, "post_visible": True, "action": "reveal"}
+            node.update(kw)
+            return node
+
+        def _adjudicate(nodes, declarations=None, keys=None):
+            nodes = nodes if isinstance(nodes, list) else [nodes]
+            return ip.adjudicate_cue_reveal_sync({
+                "declarations": len(nodes) if declarations is None else declarations,
+                "keys": [n["key"] for n in nodes] if keys is None else keys,
+                "has_cue_map": True, "has_timeline": True,
+                "time_src": "T-block", "nodes": nodes}, rules)
+
+        vis = {"pre_opacity": 1.0, "pre_area": 100.0, "pre_css_visible": True,
+               "pre_visible": True}
+        hide_post = {"post_opacity": 0.0, "post_area": 0.0, "post_css_visible": True,
+                     "post_visible": False}
+        tc.assert_equal(_adjudicate(_n(action="present", **vis))[0], gs.PASS,
+                        "F4-B1 present 前后在场判 PASS")
+        tc.assert_equal(_adjudicate(_n(status="FAIL", reason="not_present_before_cue",
+                                       action="present"))[0], gs.FAIL,
+                        "F4-B2 present 前帧不在场判 FAIL")
+        tc.assert_equal(_adjudicate(_n(status="FAIL", reason="not_visible_at_cue",
+                                       action="present", **vis, **hide_post))[0], gs.FAIL,
+                        "F4-B3 present CUE 后不可见判 FAIL")
+        tc.assert_equal(_adjudicate(_n(action="emphasis", changed_props=["boxShadow"],
+                                       **vis))[0], gs.PASS,
+                        "F4-B4 emphasis 前后在场且有可测样式变化判 PASS")
+        st_e, lines_e, findings_e, _m_e = _adjudicate(_n(
+            status="FAIL", reason="emphasis_not_observed", action="emphasis",
+            changed_props=[], **vis))
+        tc.assert_equal(st_e, gs.FAIL, "F4-B5 emphasis 无可测变化判 FAIL 不读成在场通过")
+        tc.assert_true(any(f.get("reason") == "emphasis_not_observed" for f in findings_e),
+                       f"F4-B6 emphasis_not_observed 独立归因：{lines_e}")
+        tc.assert_equal(_adjudicate(_n(status="FAIL", reason="not_present_before_cue",
+                                       action="emphasis", changed_props=[]))[0], gs.FAIL,
+                        "F4-B7 emphasis 前帧不在场判 FAIL")
+        tc.assert_equal(_adjudicate(_n(status="FAIL", reason="not_visible_at_cue",
+                                       action="emphasis", changed_props=["boxShadow"],
+                                       **vis, **hide_post))[0], gs.FAIL,
+                        "F4-B8 emphasis CUE 后不可见判 FAIL")
+        tc.assert_equal(_adjudicate(_n(action="emphasis", changed_props=[], **vis))[0],
+                        gs.UNTESTED, "F4-B9 自称 PASS 的 emphasis 无 changed_props 读数不得放行")
+        tc.assert_equal(_adjudicate(_n(status="UNTESTED", reason="unknown_cue_action",
+                                       action="glow"))[0], gs.UNTESTED,
+                        "F4-B10 未知动作节点保持 UNTESTED")
+        legacy = _n()
+        legacy.pop("action")
+        tc.assert_equal(_adjudicate(legacy)[0], gs.PASS,
+                        "F4-B11 缺 action 的旧节点按 reveal 默认语义兼容")
+        tc.assert_equal(_adjudicate(_n(action="reveal", **vis))[0], gs.UNTESTED,
+                        "F4-B12 reveal 前后均在场的畸形 PASS 读数不得放行（不把 emphasis 当通用）")
+        tc.assert_equal(_adjudicate(_n(status="FAIL", reason="visible_before_cue",
+                                       action="reveal", **vis))[0], gs.FAIL,
+                        "F4-B13 reveal 提前露出保留既有 FAIL 归因")
+
+        # ── F4：JS 取数面（真 preview_capture.js + 桩 DOM）──
+        node_bin = shutil.which("node")
+        tc.assert_true(node_bin is not None, "F4-C0 Node 在位")
+        js_path = script_dir / "preview_capture.js"
+        if node_bin is not None:
+            harness = r"""
+const vm = require('vm');
+const Module = require('module');
+const originalLoad = Module._load;
+Module._load = function(request, parent, isMain) {
+    if (request === 'puppeteer-core') return {};
+    return originalLoad.apply(this, arguments);
+};
+const { measureCueRevealSync } = require(process.argv[1]);
+async function runCase(spec) {
+    let now = 0;
+    const tl = { pause() {}, seek(t) { now = Number(t) || 0; }, duration() { return 20; } };
+    const el = {
+        id: 'x', tagName: 'DIV', parentElement: null,
+        getAttribute(name) {
+            if (name === 'data-cue-at') return '词';
+            if (name === 'data-cue-action')
+                return spec.action === undefined ? null : spec.action;
+            return null;
+        },
+        closest() { return { getAttribute() { return 's1'; } }; },
+        getBoundingClientRect() {
+            const w = spec.areaAt ? spec.areaAt(now) : 100;
+            return { left: 0, right: w, top: 0, bottom: 1, width: w, height: 1 };
+        },
+    };
+    const win = {
+        C: {'s1:词': 2}, S: [{scene_id: 1, start: 0, end: 10}],
+        innerWidth: 1920, innerHeight: 1080,
+        gsap: { ticker: { tick() {} } }, tl: tl,
+    };
+    const page = {
+        evaluate: async (fn, arg) => vm.runInNewContext(
+            '(' + fn.toString() + ')(' + JSON.stringify(arg) + ')',
+            {
+                window: win, gsap: win.gsap,
+                document: {
+                    documentElement: { clientWidth: 1920, clientHeight: 1080 },
+                    querySelectorAll() { return [el]; },
+                    getElementById() { return null; },
+                    querySelector() { return null; },
+                },
+                getComputedStyle(n) {
+                    return {
+                        opacity: String(spec.opacityAt ? spec.opacityAt(now) : 1),
+                        visibility: 'visible', display: 'block',
+                        boxShadow: spec.boxShadowAt ? spec.boxShadowAt(now) : 'none',
+                        color: 'rgb(0, 0, 0)',
+                    };
+                },
+            }),
+    };
+    return await measureCueRevealSync(page, {
+        preSeconds: 0.15, postSeconds: 0.35, visibleOpacityMin: 0.05,
+        fallbackWindows: [],
+    });
+}
+(async () => {
+    const out = {
+        reveal_default: await runCase({areaAt: t => t < 2 ? 0 : 100}),
+        reveal_always_visible: await runCase({action: 'reveal'}),
+        present_pass: await runCase({action: 'present'}),
+        present_premissing: await runCase({action: 'present',
+            opacityAt: t => t < 2 ? 0 : 1}),
+        emphasis_pass: await runCase({action: 'emphasis',
+            boxShadowAt: t => t < 2 ? 'none' : '0 0 0 8px rgb(47, 111, 237)'}),
+        emphasis_nochange: await runCase({action: 'emphasis'}),
+        emphasis_premissing: await runCase({action: 'emphasis',
+            opacityAt: t => t < 2 ? 0 : 1,
+            boxShadowAt: t => t < 2 ? 'none' : '0 0 0 8px rgb(47, 111, 237)'}),
+        unknown_action: await runCase({action: 'glow'}),
+    };
+    process.stdout.write(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+            proc = subprocess.run([node_bin, "-e", harness, str(js_path)],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  timeout=30)
+            tc.assert_equal(proc.returncode, 0, f"F4-C1 JS 夹具可运行：{proc.stderr[-400:]}")
+            got_js = json.loads(proc.stdout) if proc.returncode == 0 else {}
+
+            def _js_node(tag):
+                res = got_js.get(tag) or {}
+                nodes = res.get("nodes") or [{}]
+                return res, nodes[0]
+
+            res, n0 = _js_node("reveal_default")
+            tc.assert_equal((n0.get("status"), n0.get("action")), ("PASS", "reveal"),
+                            "F4-C2 JS 默认 reveal 旧语义不变")
+            res, n0 = _js_node("reveal_always_visible")
+            tc.assert_equal((n0.get("status"), n0.get("reason")), ("FAIL", "visible_before_cue"),
+                            "F4-C3 JS reveal 前帧可见仍 FAIL visible_before_cue")
+            res, n0 = _js_node("present_pass")
+            tc.assert_equal(n0.get("status"), "PASS", "F4-C4 JS present 前后在场 PASS")
+            res, n0 = _js_node("present_premissing")
+            tc.assert_equal((n0.get("status"), n0.get("reason")),
+                            ("FAIL", "not_present_before_cue"),
+                            "F4-C5 JS present 前帧不在场 FAIL not_present_before_cue")
+            res, n0 = _js_node("emphasis_pass")
+            tc.assert_equal((n0.get("status"), n0.get("changed_props")),
+                            ("PASS", ["boxShadow"]),
+                            "F4-C6 JS emphasis 测到 boxShadow 变化 PASS")
+            js_em = res
+            res, n0 = _js_node("emphasis_nochange")
+            tc.assert_equal((n0.get("status"), n0.get("reason"), n0.get("changed_props")),
+                            ("FAIL", "emphasis_not_observed", []),
+                            "F4-C7 JS emphasis 无变化 FAIL emphasis_not_observed")
+            res, n0 = _js_node("emphasis_premissing")
+            tc.assert_equal((n0.get("status"), n0.get("reason")),
+                            ("FAIL", "not_present_before_cue"),
+                            "F4-C8 JS emphasis 前帧不在场 FAIL")
+            res, n0 = _js_node("unknown_action")
+            tc.assert_equal((n0.get("status"), n0.get("reason")),
+                            ("UNTESTED", "unknown_cue_action"),
+                            "F4-C9 JS 未知动作 UNTESTED unknown_cue_action")
+            js_em_obj = {"declarations": 1, "keys": js_em.get("keys"),
+                         "has_cue_map": True, "has_timeline": True,
+                         "time_src": js_em.get("time_src"),
+                         "nodes": js_em.get("nodes")}
+            tc.assert_equal(ip.adjudicate_cue_reveal_sync(js_em_obj, rules)[0], gs.PASS,
+                            "F4-C10 JS emphasis 读数经 Python 裁定同判 PASS")
+            js_no = got_js.get("emphasis_nochange") or {}
+            js_no_obj = {"declarations": 1, "keys": js_no.get("keys"),
+                         "has_cue_map": True, "has_timeline": True,
+                         "time_src": js_no.get("time_src"),
+                         "nodes": js_no.get("nodes")}
+            tc.assert_equal(ip.adjudicate_cue_reveal_sync(js_no_obj, rules)[0], gs.FAIL,
+                            "F4-C11 JS emphasis 无变化经 Python 裁定同判 FAIL")
+
+        # ── R3：严格解析与声明/写盘/重放集合闭合 ──
+        single_q = ("/* CUE-MAP-START */\nvar C = {\n  's1:词': 2.0,\n};\n/* CUE-MAP-END */")
+        p_sq = cr.parse_cue_map(single_q)
+        tc.assert_true(p_sq["has_block"] and p_sq["entries"] == {} and len(p_sq["problems"]) == 1,
+                       f"R3-A1 单引号写盘形制解析为异常，不读成 0 条闭合：{p_sq}")
+        garbage = cr.parse_cue_map(
+            "/* CUE-MAP-START */\nvar C = {\n  garbage line\n};\n/* CUE-MAP-END */")
+        tc.assert_true(garbage["entries"] == {} and len(garbage["problems"]) == 1,
+                       f"R3-A2 无冒号脏行不再静默跳过：{garbage}")
+        malformed = cr.parse_cue_map(
+            '/* CUE-MAP-START */\nvar C = {\n  "s1" : 3.0,\n};\n/* CUE-MAP-END */')
+        tc.assert_true(malformed["entries"] == {} and len(malformed["problems"]) == 1,
+                       f"R3-A3 非法键（缺场景:词）点名：{malformed}")
+        dup_block = cr.parse_cue_map(
+            '/* CUE-MAP-START */\nvar C = {\n  "s1:词": 2.0,\n  "s1:词": 2.0,\n};\n'
+            '/* CUE-MAP-END */')
+        tc.assert_true(len(dup_block["entries"]) == 1 and len(dup_block["problems"]) == 1,
+                       f"R3-A4 重复键点名且不静默覆盖：{dup_block}")
+        valid_block = cr.format_cue_map([("s1:词", 2.0)])
+        tc.assert_equal(cr.parse_cue_map(valid_block)["problems"], [],
+                        "R3-A5 写盘器形制正例零解析问题")
+
+        man_r3 = {"scenes": [{"scene_id": "s1", "method": "asr_forced", "norm": "好词别",
+                              "chars": [[1.0, 1.4, 1], [2.0, 2.4, 1], [3.0, 3.4, 1]],
+                              "sentences": [{"text": "好词别", "rel_start": 1.0,
+                                             "rel_end": 3.6}]}]}
+        with tempfile.TemporaryDirectory() as td3:
+            mp3 = Path(td3) / "_timeline_manifest.json"
+
+            def _load_r3(html_text, man_obj=man_r3):
+                mp3.write_text(json.dumps(man_obj, ensure_ascii=False), encoding="utf-8")
+                return ip.load_cue_anchor_facts(html_text, mp3)
+
+            def _page_r3(decl_html, block_text):
+                return (f'<div data-scene-id="s1">{decl_html}</div><script>{block_text}</script>')
+
+            facts, why_r3 = _load_r3(_page_r3('<span data-cue-at="词">x</span>', valid_block))
+            tc.assert_true(facts is not None and why_r3 is None,
+                           f"R3-B1 正例取数成功：{why_r3}")
+            tc.assert_equal((facts["entries"], facts["declaration_keys"],
+                             facts["map_missing_declared"], facts["map_extra_keys"],
+                             facts["declaration_conflict"], facts["declaration_invalid"],
+                             facts["ambiguous"]),
+                            (1, 1, [], [], [], [], []),
+                            "R3-B2 正例声明/写盘/重放集合闭合，新桶全空")
+            tc.assert_equal(facts["tiers"], {"char": 1}, "R3-B3 正例重放证据仍为 char")
+            facts, why_r3 = _load_r3(_page_r3('<span data-cue-at="词">x</span>', single_q))
+            tc.assert_true(facts is None and "解析异常" in why_r3,
+                           f"R3-B4 单引号块在闭合取数面 fail-closed：{why_r3}")
+            facts, why_r3 = _load_r3(_page_r3('<span data-cue-at="词">x</span>',
+                                              cr.format_cue_map([])))
+            tc.assert_true(facts is not None and facts["entries"] == 0
+                           and facts["map_missing_declared"] == ["s1:词"],
+                           f"R3-B5 0 条写盘但声明在位 → 缺键桶点名：{_clean_path(facts, td3)}")
+            st_z, lines_z, findings_z, _m_z = ip.adjudicate_cue_reveal_sync(
+                {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True,
+                 "has_timeline": True, "time_src": "T-block", "nodes": [_n()]},
+                rules, anchor_facts=facts)
+            tc.assert_equal(st_z, gs.UNTESTED,
+                            f"R3-B6 0 条写盘 + 声明在位不得读成闭合通过：{lines_z}")
+            tc.assert_true(any("声明键未写入" in str(f.get("detail") or "") for f in findings_z),
+                           f"R3-B7 缺键闭合缺口单独归因：{findings_z}")
+            facts, _ = _load_r3(_page_r3('<span data-cue-at="词">x</span>',
+                                         cr.format_cue_map([("s1:词", 2.0),
+                                                            ("s1:别", 3.0)])))
+            tc.assert_equal(facts["map_extra_keys"], ["s1:别"],
+                            f"R3-B8 多余键点名：{_clean_path(facts, td3)}")
+            st_x, lines_x, findings_x, _m_x = ip.adjudicate_cue_reveal_sync(
+                {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True,
+                 "has_timeline": True, "time_src": "T-block", "nodes": [_n()]},
+                rules, anchor_facts=facts)
+            tc.assert_equal(st_x, gs.UNTESTED,
+                            f"R3-B9 多余键不得读成闭合通过：{lines_x}")
+            tc.assert_true(any("CUE-MAP 含未声明多余键" in str(f.get("detail") or "")
+                               for f in findings_x),
+                           "R3-B10 多余键独立归因")
+            facts, _ = _load_r3(_page_r3(
+                '<span data-cue-at="词">x</span><span data-cue-at="别">y</span>',
+                cr.format_cue_map([("s1:词", 2.0)])))
+            tc.assert_equal(facts["map_missing_declared"], ["s1:别"],
+                            f"R3-B11 声明缺项点名：{_clean_path(facts, td3)}")
+            st_m, lines_m, _fm, _mm = ip.adjudicate_cue_reveal_sync(
+                {"declarations": 2, "keys": ["s1:词", "s1:别"], "has_cue_map": True,
+                 "has_timeline": True, "time_src": "T-block",
+                 "nodes": [_n("词"), _n("别")]},
+                rules, anchor_facts=facts)
+            tc.assert_equal(st_m, gs.UNTESTED,
+                            f"R3-B12 缺项不得读成闭合通过：{lines_m}")
+            facts, _ = _load_r3(_page_r3(
+                '<span data-cue-at="词" data-cue-match="词">x</span>'
+                '<span data-cue-at="词" data-cue-match="别">y</span>',
+                cr.format_cue_map([("s1:词", 2.0)])))
+            tc.assert_equal(facts["declaration_conflict"], ["s1:词"],
+                            f"R3-B13 同键声明匹配片段冲突点名：{_clean_path(facts, td3)}")
+            st_c, lines_c, findings_c, _mc = ip.adjudicate_cue_reveal_sync(
+                {"declarations": 2, "keys": ["s1:词", "s1:词"], "has_cue_map": True,
+                 "has_timeline": True, "time_src": "T-block",
+                 "nodes": [_n(), _n()]},
+                rules, anchor_facts=facts)
+            tc.assert_equal(st_c, gs.UNTESTED,
+                            f"R3-B14 冲突声明不得读成闭合通过：{lines_c}")
+            tc.assert_true(any("同键声明匹配片段冲突" in str(f.get("detail") or "")
+                               for f in findings_c),
+                           "R3-B15 声明冲突独立归因")
+            facts, _ = _load_r3('<span data-cue-at="词">x</span><script>'
+                                + valid_block + '</script>')
+            tc.assert_true("None:词" in facts["declaration_invalid"],
+                           f"R3-B16 无场归属声明进入不可归属桶：{_clean_path(facts, td3)}")
+            st_i, lines_i, findings_i, _mi = ip.adjudicate_cue_reveal_sync(
+                {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True,
+                 "has_timeline": True, "time_src": "T-block", "nodes": [_n()]},
+                rules, anchor_facts=facts)
+            tc.assert_equal(st_i, gs.UNTESTED,
+                            f"R3-B17 不可归属声明不得读成闭合通过：{lines_i}")
+            tc.assert_true(any("声明形式不可归属" in str(f.get("detail") or "")
+                               for f in findings_i),
+                           "R3-B18 不可归属声明独立归因")
+            man_amb = {"scenes": [{"scene_id": "s1", "method": "asr_forced", "norm": "词词",
+                                   "chars": [[1.0, 1.4, 1], [2.0, 2.4, 1]],
+                                   "sentences": [{"text": "词词", "rel_start": 1.0,
+                                                  "rel_end": 2.6}]}]}
+            facts, _ = _load_r3(_page_r3('<span data-cue-at="词">x</span>',
+                                         cr.format_cue_map([("s1:词", 1.0)])),
+                                man_obj=man_amb)
+            tc.assert_equal([x["key"] for x in facts["ambiguous"]], ["s1:词"],
+                            f"R3-B19 多次出现证据等级进 ambiguous 桶：{_clean_path(facts, td3)}")
+            st_a, lines_a, findings_a, _ma = ip.adjudicate_cue_reveal_sync(
+                {"declarations": 1, "keys": ["s1:词"], "has_cue_map": True,
+                 "has_timeline": True, "time_src": "T-block", "nodes": [_n()]},
+                rules, anchor_facts=facts)
+            tc.assert_equal(st_a, gs.UNTESTED,
+                            f"R3-B20 歧义匹配不得读成唯一词级实测：{lines_a}")
+            tc.assert_true(any("短语多次出现" in str(f.get("detail") or "")
+                               for f in findings_a),
+                           "R3-B21 歧义证据等级独立归因")
+            st_na, _ln, _fn, _mn = ip.adjudicate_cue_reveal_sync(
+                {"declarations": 0, "keys": [], "time_src": "T-block", "nodes": []}, rules)
+            tc.assert_equal(st_na, gs.NOT_APPLICABLE,
+                            "R3-B22 仅无声明时判 NOT_APPLICABLE（0 条写盘不判 N/A）")
+
+        # ── 匹配单源：业务概念键 vs ASR 匹配片段 ──
+        m_text = "棉腔加减"
+        m_norm = cr.normalize(m_text)
+        m_chars = [[round(1.0 + i * 0.5, 3), round(1.3 + i * 0.5, 3), 1]
+                   for i in range(len(m_norm))]
+        m_sent = [{"text": m_text, "rel_start": 1.0,
+                   "rel_end": round(1.0 + len(m_norm) * 0.5, 3)}]
+        man_match = {"scenes": [{"scene_id": "s1", "method": "asr_forced",
+                                 "norm": m_norm, "chars": m_chars, "sentences": m_sent}]}
+        scenes_match = {"1": man_match["scenes"][0]}
+        t_match = round(1.0 + m_norm.find(cr.normalize("加减")) * 0.5, 3)
+        new_match_html = ('<div data-scene-id="s1"><span data-cue-at="减振垫" '
+                          'data-cue-match="加减" data-cue-action="present">x</span></div>'
+                          '<script>timeline()</script>')
+        decls_new = cr.scan_cue_declarations(new_match_html)
+        tc.assert_equal((decls_new[0]["cue"], decls_new[0]["match"],
+                         decls_new[0]["action"]),
+                        ("减振垫", "加减", "present"),
+                        "MATCH-A1 声明扫描保留业务概念、匹配片段与动作三字段")
+        new_html_out, ch_new, p_new = cr.resolve_and_apply(new_match_html, scenes_match)
+        tc.assert_equal((ch_new, p_new), (True, []),
+                        f"MATCH-A2 概念不在旁白但匹配片段在旁白可正常解析：{p_new}")
+        tc.assert_true(f'"s1:减振垫": {t_match},' in new_html_out
+                       and '"s1:加减"' not in new_html_out,
+                       f"MATCH-A3 CUE-MAP 键仍用业务概念、时刻取匹配片段：{new_html_out[-400:]}")
+        tc.assert_true(new_match_html.count("加减") == 1
+                       and new_match_html.count("data-cue-match") == 1,
+                       "MATCH-A4 匹配片段只维护一处（data-cue-match）")
+        old_match_html = ('<div data-scene-id="s1"><span data-cue-at="加减">x</span></div>'
+                          '<script>timeline()</script>')
+        old_html_out, ch_old, p_old = cr.resolve_and_apply(old_match_html, scenes_match)
+        tc.assert_true(ch_old and not p_old and f'"s1:加减": {t_match},' in old_html_out,
+                       "MATCH-A5 旧写法（data-cue-at 即匹配词）语义保持不变")
+        with tempfile.TemporaryDirectory() as td4:
+            mp4 = Path(td4) / "_timeline_manifest.json"
+            mp4.write_text(json.dumps(man_match, ensure_ascii=False), encoding="utf-8")
+            match_map_html = ('<div data-scene-id="s1"><span data-cue-at="减振垫" '
+                              'data-cue-match="加减">x</span></div><script>'
+                              + cr.format_cue_map([("s1:减振垫", t_match)]) + '</script>')
+            facts_m, why_m = ip.load_cue_anchor_facts(match_map_html, mp4)
+            tc.assert_true(facts_m is not None and why_m is None
+                           and facts_m["map_missing_declared"] == []
+                           and facts_m["map_extra_keys"] == []
+                           and facts_m["recheck_not_pass"] == []
+                           and facts_m["value_mismatch"] == [],
+                           f"MATCH-A6 闭合重放按 data-cue-match 解析且键仍为业务概念：{_clean_path(facts_m, td4)} {why_m}")
+
+        # ── F5：cueAt 字面量场景归属（不回退猜变量）──
+        f5_html = ('<div data-scene-id="s1"><p id="s1-a">一</p></div>'
+                   '<div data-scene-id="s2"><p id="s2-a">二</p></div>'
+                   '<script>var T={s1:0,s2:3};function cueAt(sc,w,f){return T[sc]+f;}'
+                   'reveal("#s1-a", cueAt("s1", "词", 1.0), 0.5);</script>')
+        f5_blocks = sp.extract_scene_blocks(f5_html)
+        f5_outside = sp.outside_elements_text(f5_html)
+        tc.assert_equal(
+            sp.attribute_statement('reveal("#s1-a", cueAt("s1", "词", 1.0), 0.5)',
+                                   f5_blocks, f5_outside),
+            ({"s1"}, None),
+            'F5-A1 cueAt("s1", ...) 字面量场景作为时间锚可归属 s1')
+        tc.assert_equal(
+            sp.attribute_statement("reveal('#s1-a', cueAt('s1','词',1.0), .5)",
+                                   f5_blocks, f5_outside),
+            ({"s1"}, None),
+            "F5-A2 cueAt('s1', ...) 单引号同样可归属")
+        c5_cross = sp.attribute_statement(
+            'tl.to("#s2-a", { opacity:1 }, cueAt("s1", "词", 1.0))',
+            f5_blocks, f5_outside)[1]
+        tc.assert_true(c5_cross is not None
+                       and c5_cross.startswith("anchor-outside-target(")
+                       and "cueAt:s1" in c5_cross,
+                       f"F5-A3 cueAt 跨场仍点名退回全量：{c5_cross}")
+        c5_var = sp.attribute_statement(
+            'reveal("#s1-a", cueAt(sceneVar, "词", 1.0), 0.5)',
+            f5_blocks, f5_outside)[1]
+        tc.assert_true(c5_var is not None and c5_var.startswith("no-time-anchor("),
+                       f"F5-A4 cueAt 非字面量场景不猜锚点：{c5_var}")
+
+        tc.mark_passed()
+    except Exception as e:
+        import traceback
+        tc.mark_failed("a3 cue intent evidence and match contract error: "
+                       + str(e) + "\n" + traceback.format_exc())
+    return tc
+
+
+
+def test_a4_observation_cost_and_retry_reuse() -> RegressionTestCase:
+    """用例A4：观察成本与重试复用（单会话多时刻取证 / 观察身份复用门 / 端口有界恢复 / 自动区间分账）"""
+    tc = RegressionTestCase(
+        "a4_observation_cost_and_retry_reuse",
+        "验证单会话多时刻截图、观察证据身份复用与失效、端口失败分类与有界重试、以及既有成本记录分项"
+    )
+    try:
+        import contextlib
+        import hashlib
+        import io
+        import subprocess as _sp
+        from types import SimpleNamespace
+        script_dir = Path(__file__).parent
+        if str(script_dir) not in sys.path:
+            sys.path.insert(0, str(script_dir))
+        import content_vacuum_precheck as cvp
+        import visual_boundary_check as vbc
+        import _gate_status as gs
+        _pr = _safe_import_pipeline_runner()
+        from generate_completion_report import generate_report
+
+        # ── A1 单会话取证腿（假 puppeteer 模块；真 node 进程）──
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            node_bin = shutil.which("node")
+            tc.assert_true(bool(node_bin), "A0 运行环境具备 node（单会话取证腿依赖）")
+            pkg = tmp / "node_modules" / "puppeteer-core"
+            pkg.mkdir(parents=True)
+            (pkg / "package.json").write_text(
+                '{"name":"puppeteer-core","version":"0.0.0-fake","main":"index.js"}',
+                encoding="utf-8")
+            (pkg / "index.js").write_text(r"""
+'use strict';
+const fs = require('fs');
+const logPath = process.env.CVP_FAKE_LOG;
+function log() {
+  const s = Array.prototype.slice.call(arguments).join(' ');
+  fs.appendFileSync(logPath, s + '\n');
+}
+let lastUrl = '';
+module.exports = {
+  launch: async function (opts) {
+    log('launch', opts.executablePath);
+    return {
+      newPage: async function () {
+        log('newPage');
+        return {
+          setViewport: async function (v) { log('viewport', JSON.stringify(v)); },
+          setDefaultNavigationTimeout: async function (ms) { log('navtimeout', String(ms)); },
+          goto: async function (url, o) { lastUrl = url; log('goto', url); },
+          waitForFunction: async function (expr) { log('waitForFunction', String(expr)); },
+          evaluate: async function (fn) {
+            const s = String(fn);
+            if (s.indexOf('data-cvp-driver') >= 0) {
+              return process.env.CVP_FAKE_DRIVER || 'ok';
+            }
+            return true;
+          },
+          screenshot: async function (o) {
+            const m = /[?&]t=([^&]+)/.exec(lastUrl);
+            const t = m ? m[1] : '?';
+            fs.writeFileSync(o.path, 'PNG:' + t);
+            log('screenshot', o.path);
+          }
+        };
+      },
+      close: async function () { log('close'); }
+    };
+  }
+};
+""", encoding="utf-8")
+            log_file = tmp / "fake_puppeteer.log"
+            log_file.write_text("", encoding="utf-8")
+            env_keys = ("NODE_PATH", "APPDATA", "USERPROFILE", "HOME",
+                        "CVP_FAKE_LOG", "CVP_FAKE_DRIVER")
+            saved_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                os.environ["NODE_PATH"] = str(tmp / "node_modules")
+                os.environ["APPDATA"] = str(tmp / "no_appdata")
+                os.environ["USERPROFILE"] = str(tmp / "no_home")
+                os.environ.pop("HOME", None)
+                os.environ["CVP_FAKE_LOG"] = str(log_file)
+                os.environ.pop("CVP_FAKE_DRIVER", None)
+                work = tmp / "work"
+                work.mkdir()
+                probe = work / "probe.html"
+                probe.write_text("<html><body></body></html>", encoding="utf-8")
+                jobs = [(0.25, work / "j0.png"), (1.5, work / "j1.png"),
+                        (7.5, work / "j2.png")]
+                st = cvp.capture_jobs(Path("chrome-stub"), probe, jobs, (1080, 1920))
+                tc.assert_equal(st.get("browser_launches"), 1,
+                                "A1 同一受控会话取数只启动一次浏览器")
+                tc.assert_equal(st.get("samples"), 3,
+                                "A1b 三时刻全部取样（不靠少采样提速）")
+                tc.assert_equal(st.get("session_mode"), "session",
+                                "A1c 取证模式如实登记为 session")
+                log_lines = log_file.read_text(encoding="utf-8").splitlines()
+                tc.assert_equal(sum(1 for x in log_lines if x.startswith("launch ")), 1,
+                                "A2 辅助进程日志确认 launch 一次")
+                tc.assert_equal(sum(1 for x in log_lines if x == "newPage"), 1,
+                                "A2b 单页复用（不是每时刻新开页面）")
+                gotos = [x for x in log_lines if x.startswith("goto ")]
+                tc.assert_equal(len(gotos), 3,
+                                "A2c 每个采样时刻重新导航一次（逐时刻状态复位）")
+                tc.assert_true(all("?t=" in g for g in gotos)
+                               and any("t=0.25" in g for g in gotos)
+                               and any("t=1.5" in g for g in gotos)
+                               and any("t=7.5" in g for g in gotos),
+                               "A2d 导航 URL 带各时刻 t 参数")
+                tc.assert_true(sum(1 for x in log_lines
+                                   if x.startswith("waitForFunction ")) == 3
+                               and any("window.__ready" in x for x in log_lines),
+                               "A2e 每个时刻等待真实就绪条件 window.__ready")
+                tc.assert_true(sum(1 for x in log_lines
+                                   if x.startswith("screenshot ")) == 3,
+                               "A2f 每个时刻各截一帧")
+                tc.assert_equal([(work / f"j{i}.png").read_text(encoding="utf-8")
+                                 for i in range(3)],
+                                ["PNG:0.25", "PNG:1.5", "PNG:7.5"],
+                                "A2g 各时刻截图产物落盘且对应各自 t")
+                tc.assert_true(sum(1 for x in log_lines if x == "close") == 1,
+                               "A2h 会话结束时关闭浏览器一次")
+
+                log_file.write_text("", encoding="utf-8")
+                os.environ["CVP_FAKE_DRIVER"] = "seek_error"
+                bad_out = work / "bad.png"
+                raised = False
+                try:
+                    cvp.capture_jobs(Path("chrome-stub"), probe,
+                                     [(2.0, bad_out)], (1080, 1920))
+                except RuntimeError:
+                    raised = True
+                tc.assert_true(raised and not bad_out.exists(),
+                               "A3 驱动状态非 ok 时单会话取证失败且不产图")
+                os.environ.pop("CVP_FAKE_DRIVER", None)
+
+                saved_which = cvp.shutil.which
+                saved_shoot = cvp.shoot
+                try:
+                    cvp.shutil.which = lambda *a, **k: None
+                    legacy_calls = []
+
+                    def _legacy_shoot(chrome, probe_, t, out, size):
+                        legacy_calls.append(float(t))
+                        out.write_bytes(b"LEGACY")
+
+                    cvp.shoot = _legacy_shoot
+                    st_fb = cvp.capture_jobs(Path("chrome-stub"), probe, jobs,
+                                             (1080, 1920))
+                finally:
+                    cvp.shutil.which = saved_which
+                    cvp.shoot = saved_shoot
+                tc.assert_equal(st_fb.get("browser_launches"), 3,
+                                "A4 node 缺失回退旧逐帧路径时启动数如实记录")
+                tc.assert_equal(st_fb.get("session_mode"), "legacy_fallback_no_node",
+                                "A4b 回退路径如实登记模式")
+                tc.assert_equal(legacy_calls, [0.25, 1.5, 7.5],
+                                "A4c 回退路径全部时刻仍逐帧取样")
+            finally:
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        # ── A5 run_heads 单次提交全部场头帧 + probe_head 跳过预取 ──
+        _T_HTML = ('<div id="root" data-width="1080" data-height="1920" data-duration="20">'
+                   '<div data-scene-id="s1"></div><div data-scene-id="s2"></div></div>'
+                   '<script>var T = { s1: 0.0, s2: 5.0 };</script>')
+        saved_h = (cvp.find_chrome, cvp.make_probe, cvp.probe_head,
+                   cvp.probe_boundary, cvp.read_driver_status, cvp.BASE_DIR,
+                   cvp.capture_jobs, cvp.shoot, vbc.measure_content_coverage)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                cvp.BASE_DIR = tmp / "work"
+                cvp.BASE_DIR.mkdir()
+                cvp.find_chrome = lambda: Path("chrome-stub")
+
+                def _mp_h(src, work):
+                    p = work / "probe.html"
+                    p.write_text("x", encoding="utf-8")
+                    return p, []
+
+                cvp.make_probe = _mp_h
+                cvp.read_driver_status = lambda *a, **k: cvp.DRIVER_OK
+                cap_calls = []
+
+                def _cap_h(chrome, probe, jobs, size):
+                    cap_calls.append([(float(t), Path(o).name) for t, o in jobs])
+                    return {"browser_launches": 1, "samples": len(jobs),
+                            "session_mode": "session"}
+
+                cvp.capture_jobs = _cap_h
+                seen_pre = []
+
+                def _ph_h(chrome, probe, sid, start, work, total, verbose, size,
+                          pre_captured=None):
+                    seen_pre.append((sid, len(pre_captured or ()), start))
+                    return {"sid": sid, "start": start, "frames": [(start, 0.3)],
+                            "min_cov": 0.3, "min_t": start, "cov_at_mark": 0.3,
+                            "rise_t": 1.0}
+
+                cvp.probe_head = _ph_h
+
+                def _no_shoot(*a, **k):
+                    shoot_forbidden_seen["n"] += 1
+                    raise AssertionError("session path must not call per-frame shoot")
+
+                shoot_forbidden_seen = {"n": 0}
+                cvp.shoot = _no_shoot
+                hf = tmp / "heads.html"
+                hf.write_text(_T_HTML, encoding="utf-8")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    rc = cvp.run_heads(hf, True, True)
+                txt = buf.getvalue()
+                objs = [json.loads(x[x.index("{"):]) for x in txt.splitlines()
+                        if x.strip().startswith("{")]
+                obj = objs[-1] if objs else {}
+                tc.assert_equal(rc, 0, "A5 run_heads 正常完成退出码 0")
+                tc.assert_equal(len(cap_calls), 1,
+                                "A5b 两场 18 帧只调用一次 capture_jobs（非每帧启动）")
+                tc.assert_equal(len(cap_calls[0]) if cap_calls else 0, 18,
+                                "A5c 全部 18 个采样点一次提交")
+                tc.assert_true(len(seen_pre) == 2
+                               and all(n == 18 for _sid, n, _st in seen_pre)
+                               and [sid for sid, _n, _st in seen_pre] == ["s1", "s2"],
+                               "A5d 每场 probe_head 都拿到完整预取集合供跳过逐帧截图")
+                tc.assert_equal(obj.get("browser_launches"), 2,
+                                "A5e 浏览器启动数=驱动核对1+会话1（不随 18 帧增长）")
+                tc.assert_equal(obj.get("samples"), 18,
+                                "A5f 样本数仍为 18（未少采样）")
+                tc.assert_equal(obj.get("session_mode"), "session",
+                                "A5g 场头读数登记会话取数模式")
+                tc.assert_true(shoot_forbidden_seen["n"] == 0,
+                               "A5h 会话命中预取时逐帧 shoot 未被调用")
+
+                cvp.probe_head = saved_h[2]
+                work2 = tmp / "phwork"
+                work2.mkdir()
+                exp_set = set()
+                for sid, start in (("s1", 0.0), ("s2", 5.0)):
+                    for t in cvp.head_window(start, 20):
+                        exp_set.add(str(work2 / f"{sid}_h{int(round(t * 1000)):07d}.png"))
+                vbc.measure_content_coverage = lambda p: 0.25
+                cvp.shoot = _no_shoot
+                row_pre = cvp.probe_head(Path("chrome"), Path("probe"),
+                                         "s1", 0.0, work2, 20, False,
+                                         (1080, 1920), pre_captured=exp_set)
+                tc.assert_equal(len(row_pre.get("frames", [])), 9,
+                                "A6 probe_head 命中预取时仍产出全部 9 帧读数")
+                tc.assert_equal(row_pre.get("min_cov"), 0.25,
+                                "A6b 预取帧仍走同一像素覆盖率判据")
+                shoot_calls = []
+
+                def _count_shoot(chrome, probe, t, out, size):
+                    shoot_calls.append(float(t))
+
+                cvp.shoot = _count_shoot
+                row_nopre = cvp.probe_head(Path("chrome"), Path("probe"),
+                                           "s1", 0.0, work2, 20, False,
+                                           (1080, 1920), pre_captured=None)
+                tc.assert_equal(len(shoot_calls), 9,
+                                "A6c 无预取时回退旧逐帧路径（9 次）")
+                tc.assert_equal(len(row_nopre.get("frames", [])), 9,
+                                "A6d 回退路径帧数不缩水")
+        finally:
+            (cvp.find_chrome, cvp.make_probe, cvp.probe_head,
+             cvp.probe_boundary, cvp.read_driver_status, cvp.BASE_DIR,
+             cvp.capture_jobs, cvp.shoot, vbc.measure_content_coverage) = saved_h
+
+        # ── B1 观察证据身份：各组成变化 → digest 变化；判据按工具种类分离 ──
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            crit = tmp / "crit"
+            crit.mkdir()
+            for name in ("content_vacuum_precheck.py", "visual_boundary_check.py",
+                         "cvp_session_capture.js", "presence_check.py",
+                         "_gsap_time_utils.py", "_gate_status.py"):
+                (crit / name).write_text("v1", encoding="utf-8")
+            proj = tmp / "proj"
+            (proj / "assets").mkdir(parents=True)
+            html = proj / "index.html"
+            html_base = ('<!DOCTYPE html><html><head>'
+                         '<link href="style.css" rel="stylesheet">'
+                         '<style>.hero{background-image:url("assets/bg.png")}</style>'
+                         '</head><body>'
+                         '<img src="assets/a.png"><div class="hero"></div>'
+                         '<div id="root" data-width="1080" data-height="1920" '
+                         'data-duration="10"><div data-scene-id="s1"></div>'
+                         '<div data-scene-id="s2"></div></div>'
+                         '<script>var T = { s1: 0.0, s2: 5.0 };</script></body></html>')
+            html.write_text(html_base, encoding="utf-8")
+            asset = proj / "assets" / "a.png"
+            asset.write_bytes(b"PNGA")
+            bg = proj / "assets" / "bg.png"
+            bg.write_bytes(b"BGA")
+            (proj / "style.css").write_text("body{}", encoding="utf-8")
+            saved_b = cvp._browser_identity
+            saved_d = cvp._driver_identity
+            dyn = {"browser": {"path": "fake-chrome", "size": 1, "mtime_ns": 1},
+                   "driver": {"node": {"path": "node", "size": 1},
+                              "puppeteer_core": {"v": "1"}}}
+            nodep = tmp / "np_modules"
+            (nodep / "puppeteer-core").mkdir(parents=True)
+            (nodep / "puppeteer-core" / "package.json").write_text(
+                '{"name":"puppeteer-core","version":"9.9.9-test"}', encoding="utf-8")
+            _saved_np = os.environ.get("NODE_PATH")
+            os.environ["NODE_PATH"] = str(nodep)
+            try:
+                _drv_np = cvp._driver_identity()
+            finally:
+                if _saved_np is None:
+                    os.environ.pop("NODE_PATH", None)
+                else:
+                    os.environ["NODE_PATH"] = _saved_np
+            tc.assert_true(any(v.get("version") == "9.9.9-test"
+                               for v in (_drv_np.get("puppeteer_core") or {}).values()),
+                           "B1j 驱动身份登记 NODE_PATH 上的 puppeteer-core（与解析候选同源）")
+            cvp._browser_identity = lambda chrome=None: dict(dyn["browser"])
+            cvp._driver_identity = lambda: dict(dyn["driver"])
+            try:
+                i0 = cvp.observation_identity("vacuum_precheck", html, criteria_dir=crit)
+                tc.assert_equal(i0.get("timing", {}).get("order"), ["s1", "s2"],
+                                "B1 身份记录实测场景顺序")
+                tc.assert_equal(i0.get("timing", {}).get("starts"),
+                                {"s1": 0.0, "s2": 5.0},
+                                "B1b 身份记录实测场起点时刻")
+                tc.assert_equal(i0.get("timing", {}).get("duration"), 10.0,
+                                "B1c 身份记录组合时长")
+                tc.assert_equal((i0.get("canvas", {}).get("w"),
+                                 i0.get("canvas", {}).get("h")),
+                                (1080, 1920), "B1d 身份记录画布尺寸")
+                refs = {a.get("ref") for a in i0.get("assets", [])}
+                tc.assert_equal(refs, {"style.css", "assets/a.png", "assets/bg.png"},
+                                "B1e 身份登记实际引用素材集合（含 CSS url() 背景）")
+                tc.assert_true(all("sha256" in a for a in i0.get("assets", [])),
+                               "B1f 身份记录各素材字节哈希")
+                tc.assert_equal(set(i0.get("criteria", {}).keys()),
+                                {"content_vacuum_precheck.py",
+                                 "visual_boundary_check.py", "cvp_session_capture.js"},
+                                "B1g 身份登记空窗判据文件集合")
+                p_crit = cvp.observation_identity("presence", html, criteria_dir=crit)
+                tc.assert_equal(set(p_crit.get("criteria", {}).keys()),
+                                {"presence_check.py", "content_vacuum_precheck.py",
+                                 "_gsap_time_utils.py", "_gate_status.py",
+                                 "visual_boundary_check.py"},
+                                "B1g2 presence 身份判据只登记实际消费文件（不含未调用的 cvp_session_capture.js）")
+                tc.assert_true(i0.get("browser", {}).get("mtime_ns") == 1
+                               and i0.get("driver", {}).get("puppeteer_core", {}).get("v") == "1",
+                               "B1h 身份记录浏览器与驱动版本条件")
+                i0b = cvp.observation_identity("vacuum_precheck", html, criteria_dir=crit)
+                tc.assert_equal(i0b.get("digest"), i0.get("digest"),
+                                "B1i 同一输入重复取身份得到同一 digest")
+                bg.write_bytes(b"BGB")
+                i_bg = cvp.observation_identity("vacuum_precheck", html, criteria_dir=crit)
+                tc.assert_true(i_bg.get("digest") != i0.get("digest")
+                               and any(a.get("ref") == "assets/bg.png"
+                                       and a.get("sha256")
+                                       == hashlib.sha256(b"BGB").hexdigest()
+                                       for a in i_bg.get("assets", [])),
+                               "B1k CSS url() 背景素材字节变化 → 身份 digest 与素材哈希变化")
+                bg.write_bytes(b"BGA")
+                tc.assert_equal(
+                    cvp.relative_asset_refs(
+                        '<div style="background:url(\'assets/x.png\')"></div>'
+                        '<img srcset="assets/y.png 1x, assets/z.png 2x">'
+                        '<video poster="assets/p.jpg"></video>'),
+                    ["assets/x.png", "assets/y.png", "assets/z.png", "assets/p.jpg"],
+                    "B1l 相对素材收集覆盖 CSS url()/srcset/poster")
+
+                html.write_text(html_base.replace("s2: 5.0", "s2: 6.0"), encoding="utf-8")
+                i_t = cvp.observation_identity("vacuum_precheck", html, criteria_dir=crit)
+                tc.assert_true(i_t.get("digest") != i0.get("digest")
+                               and i_t["timing"]["starts"].get("s2") == 6.0,
+                               "B2 HTML 时刻变化 → 身份 digest 变化")
+                html.write_text(html_base, encoding="utf-8")
+
+                asset.write_bytes(b"PNGB")
+                i_a = cvp.observation_identity("vacuum_precheck", html, criteria_dir=crit)
+                tc.assert_true(i_a.get("digest") != i0.get("digest"),
+                               "B3 素材字节变化 → 身份 digest 变化")
+                asset.write_bytes(b"PNGA")
+
+                html.write_text(html_base.replace('data-width="1080"', 'data-width="720"'),
+                                encoding="utf-8")
+                i_c = cvp.observation_identity("vacuum_precheck", html, criteria_dir=crit)
+                tc.assert_true(i_c.get("digest") != i0.get("digest")
+                               and i_c["canvas"]["w"] == 720,
+                               "B4 画布变化 → 身份 digest 变化")
+                html.write_text(html_base, encoding="utf-8")
+
+                p_before = cvp.observation_identity("presence", html, criteria_dir=crit)
+                v_before = cvp.observation_identity("vacuum_precheck", html,
+                                                   criteria_dir=crit)
+                (crit / "presence_check.py").write_text("v2", encoding="utf-8")
+                p_after = cvp.observation_identity("presence", html, criteria_dir=crit)
+                v_after = cvp.observation_identity("vacuum_precheck", html,
+                                                   criteria_dir=crit)
+                tc.assert_true(p_after.get("digest") != p_before.get("digest"),
+                               "B5 相关判据变化 → 该工具 digest 变化")
+                tc.assert_equal(v_after.get("digest"), v_before.get("digest"),
+                                "B5b 无关判据变化只失效对应证据（空窗身份不变）")
+                (crit / "presence_check.py").write_text("v1", encoding="utf-8")
+
+                dyn["browser"]["mtime_ns"] = 2
+                i_br = cvp.observation_identity("vacuum_precheck", html, criteria_dir=crit)
+                tc.assert_true(i_br.get("digest") != i0.get("digest"),
+                               "B6 浏览器条件变化 → 身份 digest 变化")
+                dyn["browser"]["mtime_ns"] = 1
+
+                dyn["driver"]["puppeteer_core"] = {"v": "2"}
+                i_dr = cvp.observation_identity("vacuum_precheck", html, criteria_dir=crit)
+                tc.assert_true(i_dr.get("digest") != i0.get("digest"),
+                               "B7 驱动版本变化 → 身份 digest 变化")
+                dyn["driver"]["puppeteer_core"] = {"v": "1"}
+
+                asset.unlink()
+                i_m = cvp.observation_identity("vacuum_precheck", html, criteria_dir=crit)
+                tc.assert_true(i_m.get("digest") != i0.get("digest")
+                               and any(a.get("ref") == "assets/a.png" and a.get("missing")
+                                       for a in i_m.get("assets", [])),
+                               "B8 素材缺失 → 身份记录 missing 且 digest 变化")
+            finally:
+                cvp._browser_identity = saved_b
+                cvp._driver_identity = saved_d
+
+        # ── B2 runner 观察复用门：同身份复用、无关配置不全失效、未测不缓存 ──
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            proj = tmp / "proj"
+            proj.mkdir()
+            (proj / "index.html").write_text(_T_HTML, encoding="utf-8")
+            temp_dir = tmp / "tmp"
+            temp_dir.mkdir()
+            r = _pr.PipelineRunner.__new__(_pr.PipelineRunner)
+            r.state = _pr.PipelineState(tmp / "state.json")
+            r.force = False
+            r.quick_fix = False
+            r.source_dir = proj
+            r.html_path = proj / "index.html"
+            r.temp_dir = temp_dir
+            r.env = dict(os.environ)
+            r.last_log_path = None
+            r.config_path = tmp / "cfg.json"
+            r.config = {}
+            r.render_raw = temp_dir / "render_raw.mp4"
+            r.output_file = tmp / "out.mp4"
+            r.render_rules = {}
+            r.audio_sync_rules = {}
+            r._log_seq = 0
+            r._current_step = None
+            r.state.mark_started("render")
+            ident_ref = {"digest": "d1"}
+            r._observation_identity = lambda kind: {"digest": ident_ref["digest"],
+                                                    "kind": kind}
+            vac_state = {"calls": 0, "rc": 0}
+
+            def _fake_run(cmd, cwd=None, env=None, desc="", attach_watchdog=None):
+                if desc == "content vacuum precheck":
+                    vac_state["calls"] += 1
+                    rc = vac_state["rc"]
+                    sp = temp_dir / "_cvp_precheck_stats.json"
+                    if rc == 0:
+                        sp.write_text(json.dumps({
+                            "browser_launches": 2, "samples": 4,
+                            "session_mode": "session"}), encoding="utf-8")
+                    return rc
+                return 0
+
+            r._run = _fake_run
+            pres_payload = {
+                "status": gs.PASS, "dead_blocks": 0, "absent": 0, "total": 2,
+                "untested": [], "scenes": [], "browser_launches": 1,
+                "sample_points": 7}
+            head_payload = {
+                "status": "OBSERVED", "scenes": 1, "frames": 9,
+                "min_cov_median": 0.3,
+                "lowest": [{"sid": "s1", "min_cov": 0.3, "min_t": 0.0,
+                            "cov_at_mark": 0.3}],
+                "latest_rise": [{"sid": "s1", "rise_t": 1.0, "min_cov": 0.3}],
+                "untested": [], "browser_launches": 2, "samples": 18,
+                "session_mode": "session"}
+            sub_calls = {"presence": 0, "heads": 0}
+            sub_mode = {"presence": "ok", "heads": "ok"}
+
+            def _fake_sub(cmd, **kwargs):
+                s = str(cmd[1]) if len(cmd) > 1 else ""
+                if s.endswith("presence_check.py"):
+                    sub_calls["presence"] += 1
+                    if sub_mode["presence"] == "raise":
+                        raise OSError("broken chain")
+                    if sub_mode["presence"] == "badjson":
+                        return SimpleNamespace(returncode=0, stdout="no json here",
+                                               stderr="")
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout="noise\n" + json.dumps(pres_payload, ensure_ascii=False),
+                        stderr="")
+                if s.endswith("content_vacuum_precheck.py"):
+                    sub_calls["heads"] += 1
+                    if sub_mode["heads"] == "raise":
+                        raise OSError("broken chain")
+                    if sub_mode["heads"] == "untested_json":
+                        return SimpleNamespace(
+                            returncode=2,
+                            stdout=json.dumps({
+                                "status": "UNTESTED", "reason": "no_driver",
+                                "scenes": 1, "frames": 0, "lowest": [],
+                                "latest_rise": [], "untested": ["s1"]},
+                                ensure_ascii=False),
+                            stderr="UNTESTED: no_driver\n")
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps(head_payload, ensure_ascii=False),
+                        stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            orig_sub = _pr.subprocess
+            _pr.subprocess = SimpleNamespace(run=_fake_sub,
+                                             TimeoutExpired=_sp.TimeoutExpired)
+            try:
+                def call_quiet(fn):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        res = fn()
+                    return res, buf.getvalue()
+
+                ok, out = call_quiet(r._vacuum_precheck_ok)
+                tc.assert_true(ok and vac_state["calls"] == 1,
+                               "B9 空窗预判首次执行取数一次")
+                vp = r.state.data.get("vacuum_precheck", {})
+                tc.assert_true(vp.get("decision") == "passed"
+                               and vp.get("browser_launches") == 2
+                               and vp.get("samples") == 4
+                               and vp.get("session_mode") == "session",
+                               "B9b 空窗预判留痕含取数计数（启动/样本/模式）")
+                ok, out = call_quiet(r._vacuum_precheck_ok)
+                tc.assert_true(ok and vac_state["calls"] == 1
+                               and r.state.data["vacuum_precheck"].get("reused") is True
+                               and "REUSE" in out,
+                               "B10 同身份二次调用复用既有判定、不重跑取数")
+                r.config["unrelated_field"] = "changed"
+                ok, out = call_quiet(r._vacuum_precheck_ok)
+                tc.assert_true(ok and vac_state["calls"] == 1,
+                               "B11 无关配置字段变化不作废观察证据")
+                ident_ref["digest"] = "d2"
+                ok, out = call_quiet(r._vacuum_precheck_ok)
+                tc.assert_true(ok and vac_state["calls"] == 2
+                               and not r.state.data["vacuum_precheck"].get("reused"),
+                               "B12 相关输入身份变化 → 重新观察")
+                r.state.data["vacuum_precheck"] = {
+                    "decision": "not_adjudicated", "exit_code": 2,
+                    "identity": {"digest": "d2"}}
+                ok, out = call_quiet(r._vacuum_precheck_ok)
+                tc.assert_true(ok and vac_state["calls"] == 3,
+                               "B13 未测(not_adjudicated)不得被复用为通过")
+                ident_ref["digest"] = "d2b"
+                vac_state["rc"] = 2
+                ok, out = call_quiet(r._vacuum_precheck_ok)
+                c_unt = vac_state["calls"]
+                ok2, out2 = call_quiet(r._vacuum_precheck_ok)
+                tc.assert_true(ok and ok2 and vac_state["calls"] == c_unt + 1
+                               and "REUSE" not in out2
+                               and r.state.data["vacuum_precheck"].get("decision")
+                               == "not_adjudicated",
+                               "B14 取数断链(rc2)不缓存，两次调用均实际取数")
+                tc.assert_true("browser_launches" not in
+                               r.state.data.get("vacuum_precheck", {}),
+                               "B14b rc2 未写新计数时不得读上一轮残留 stats 文件")
+                vac_state["rc"] = 0
+                saved_ident_fn = r._observation_identity
+                r._observation_identity = lambda kind: {
+                    "digest": "identity-error:RuntimeError", "kind": kind}
+                c_err = vac_state["calls"]
+                ok, out = call_quiet(r._vacuum_precheck_ok)
+                ok2, out2 = call_quiet(r._vacuum_precheck_ok)
+                tc.assert_true(ok and ok2 and vac_state["calls"] == c_err + 2
+                               and "REUSE" not in out2,
+                               "B15 身份取数失败(identity-error)不得被复用")
+                r._observation_identity = saved_ident_fn
+                r.state.data["vacuum_precheck"] = {
+                    "decision": "passed", "exit_code": 0,
+                    "identity": {"digest": "d-old"}}
+                c_mis = vac_state["calls"]
+                ok, out = call_quiet(r._vacuum_precheck_ok)
+                tc.assert_true(ok and vac_state["calls"] == c_mis + 1,
+                               "B16 身份不符不得复用旧绿灯")
+                vac_state["rc"] = 1
+                ident_ref["digest"] = "d3"
+                ok, out = call_quiet(r._vacuum_precheck_ok)
+                c_blk = vac_state["calls"]
+                ok2, out2 = call_quiet(r._vacuum_precheck_ok)
+                tc.assert_true(not ok and not ok2 and vac_state["calls"] == c_blk
+                               and "复用既有阻断" in out2,
+                               "B17 既有阻断判定同身份可复用且仍阻断渲染")
+
+                # presence
+                ident_ref["digest"] = "p1"
+                sub_calls["presence"] = 0
+                call_quiet(r._presence_note)
+                pe = r.state.data.get("presence_check", {})
+                tc.assert_true(sub_calls["presence"] == 1
+                               and pe.get("verdict") == gs.PASS
+                               and isinstance(pe.get("lines"), list)
+                               and pe.get("browser_launches") == 1
+                               and pe.get("sample_points") == 7,
+                               "B18 在场读数首次取数并留痕计数")
+                call_quiet(r._presence_note)
+                tc.assert_true(sub_calls["presence"] == 1
+                               and r.state.data["presence_check"].get("reused") is True,
+                               "B19 在场读数同身份复用不重跑")
+                r.config["unrelated_field"] = "again"
+                call_quiet(r._presence_note)
+                tc.assert_true(sub_calls["presence"] == 1,
+                               "B19b 无关配置变化不作废在场读数")
+                ident_ref["digest"] = "p2"
+                call_quiet(r._presence_note)
+                tc.assert_true(sub_calls["presence"] == 2
+                               and not r.state.data["presence_check"].get("reused"),
+                               "B19c 在场读数身份变化重新取数")
+                ident_ref["digest"] = "p3"
+                sub_mode["presence"] = "raise"
+                call_quiet(r._presence_note)
+                pe_broken = r.state.data.get("presence_check", {})
+                tc.assert_true(sub_calls["presence"] == 3
+                               and pe_broken.get("verdict") == gs.UNTESTED
+                               and not pe_broken.get("lines"),
+                               "B20 在场取数断链记 UNTESTED 且不带读数行")
+                sub_mode["presence"] = "ok"
+                call_quiet(r._presence_note)
+                tc.assert_true(sub_calls["presence"] == 4
+                               and r.state.data["presence_check"].get("verdict") == gs.PASS
+                               and not r.state.data["presence_check"].get("reused"),
+                               "B20b UNTESTED 不被复用，同身份再次调用须重新取数")
+                r.state.data["presence_check"] = {
+                    "verdict": gs.PASS, "identity": {"digest": "p3"}}
+                call_quiet(r._presence_note)
+                tc.assert_true(sub_calls["presence"] == 5,
+                               "B21 缺读数行的旧 PASS 证据不得复用")
+
+                # vacuum heads
+                ident_ref["digest"] = "h1"
+                sub_calls["heads"] = 0
+                call_quiet(r._vacuum_head_note)
+                he = r.state.data.get("vacuum_head_check", {})
+                tc.assert_true(sub_calls["heads"] == 1
+                               and he.get("verdict") == "OBSERVED"
+                               and he.get("browser_launches") == 2
+                               and he.get("samples") == 18
+                               and he.get("session_mode") == "session",
+                               "B22 场头读数首次取数并留痕启动/样本/模式")
+                call_quiet(r._vacuum_head_note)
+                tc.assert_true(sub_calls["heads"] == 1
+                               and r.state.data["vacuum_head_check"].get("reused") is True,
+                               "B23 场头读数同身份复用不重跑 108 帧")
+                r.config["unrelated_field"] = "third"
+                call_quiet(r._vacuum_head_note)
+                tc.assert_true(sub_calls["heads"] == 1,
+                               "B23b 无关配置变化不作废场头读数")
+                ident_ref["digest"] = "h2"
+                call_quiet(r._vacuum_head_note)
+                tc.assert_true(sub_calls["heads"] == 2
+                               and not r.state.data["vacuum_head_check"].get("reused"),
+                               "B23c 相关身份变化重新观察场头")
+                ident_ref["digest"] = "h3"
+                sub_mode["heads"] = "untested_json"
+                call_quiet(r._vacuum_head_note)
+                tc.assert_true(sub_calls["heads"] == 3
+                               and r.state.data["vacuum_head_check"].get("verdict")
+                               == "UNTESTED",
+                               "B24 场头未测(OBSERVED缺席)如实记 UNTESTED")
+                sub_mode["heads"] = "ok"
+                call_quiet(r._vacuum_head_note)
+                tc.assert_true(sub_calls["heads"] == 4
+                               and r.state.data["vacuum_head_check"].get("verdict")
+                               == "OBSERVED"
+                               and not r.state.data["vacuum_head_check"].get("reused"),
+                               "B24b 场头 UNTESTED 不缓存为通过，同身份重取")
+            finally:
+                _pr.subprocess = orig_sub
+
+        # ── B25 presence_check.measure 的取数计数（启动数/样本点数）──
+        import presence_check as pc
+        saved_pc = (pc.scene_windows, pc.build_probe, pc.probe_rows,
+                    pc.cvp.viewport_for, pc.cvp.viewport_confirmed,
+                    pc.cvp.find_chrome)
+        try:
+            with tempfile.TemporaryDirectory() as td_p:
+                hp = Path(td_p) / "index.html"
+                hp.write_text("<html><body></body></html>", encoding="utf-8")
+                pc.scene_windows = lambda p: {"s1": (0.0, 10.0)}
+                pc.cvp.viewport_for = lambda p: (1080, 1920, "data-attr")
+                pc.cvp.viewport_confirmed = lambda src: True
+                pc.cvp.find_chrome = lambda: Path("chrome-stub")
+                pc.build_probe = lambda html, tmp, wins: Path(tmp) / "probe.html"
+                pc.probe_rows = lambda chrome, probe, size: [
+                    {"scene": "s1", "samples": 5,
+                     "nodes": [{"c": True, "o": 1.0, "p": -1, "l": "div#a"}]}]
+                res_pc = pc.measure(hp, work=Path(td_p))
+                tc.assert_true(res_pc.get("status") == gs.PASS
+                               and res_pc.get("browser_launches") == 1
+                               and res_pc.get("sample_points") == 5,
+                               "B25 presence_check.measure 如实登记浏览器启动数 1 与样本点数 5")
+        finally:
+            (pc.scene_windows, pc.build_probe, pc.probe_rows,
+             pc.cvp.viewport_for, pc.cvp.viewport_confirmed,
+             pc.cvp.find_chrome) = saved_pc
+
+        # ── C 端口失败分类与有界恢复（日志夹具 + 零真实渲染 step_render）──
+        r_cls = _pr.PipelineRunner.__new__(_pr.PipelineRunner)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            unsafe_text = (
+                "page.goto failed for http://localhost:1720/index.html\n"
+                "net::ERR_UNSAFE_PORT at http://localhost:1720/index.html\n"
+                "Failed: net::ERR_UNSAFE_PORT\n"
+                "net::ERR_UNSAFE_PORT at http://localhost:1720/index.html\n")
+            log_unsafe = tmp / "unsafe.log"
+            log_unsafe.write_text(unsafe_text, encoding="utf-8")
+            cl_u = r_cls._classify_render_failure(log_unsafe)
+            tc.assert_equal(cl_u.get("category"), "unsafe_port_page_not_started",
+                            "C1 ERR_UNSAFE_PORT 且页面未开始 → 端口类")
+            tc.assert_equal(cl_u.get("attempts_counted"), 1,
+                            "C1b 同一错误多行打印只计一次尝试")
+            tc.assert_true(cl_u.get("error_lines_count") == 2
+                           and len(cl_u.get("error_signatures", [])) >= 1,
+                           "C1c 错误行去重统计与原始行数区分")
+            log_mid = tmp / "mid.log"
+            log_mid.write_text(unsafe_text + "Target closed\n", encoding="utf-8")
+            tc.assert_equal(r_cls._classify_render_failure(log_mid).get("category"),
+                            "browser_exit_mid_render",
+                            "C2 端口报错同时出现中途浏览器退出 → 中途退出类")
+            log_cf = tmp / "cf.log"
+            log_cf.write_text(unsafe_text + "CONTENT INVALID: blank frames\n",
+                              encoding="utf-8")
+            tc.assert_equal(r_cls._classify_render_failure(log_cf).get("category"),
+                            "content_failure",
+                            "C3 端口报错同时出现内容失败 → 内容失败类")
+            log_c2 = tmp / "c2.log"
+            log_c2.write_text("Target closed while capturing\n", encoding="utf-8")
+            tc.assert_equal(r_cls._classify_render_failure(log_c2).get("category"),
+                            "browser_exit_mid_render",
+                            "C2b 无端口报错的中途退出仍归中途退出类")
+            log_c3 = tmp / "c3.log"
+            log_c3.write_text("CONTENT INVALID: blank frames\n", encoding="utf-8")
+            tc.assert_equal(r_cls._classify_render_failure(log_c3).get("category"),
+                            "content_failure", "C3b 内容失败独立归类")
+            log_other = tmp / "other.log"
+            log_other.write_text("Error: unrelated failure\n", encoding="utf-8")
+            tc.assert_equal(r_cls._classify_render_failure(log_other).get("category"),
+                            "other", "C4 其他失败归 other（不泛化重试）")
+            tc.assert_equal(r_cls._classify_render_failure(tmp / "missing.log")
+                            .get("category"), "unknown",
+                            "C4b 日志缺失归 unknown（不套用端口恢复）")
+            log_empty = tmp / "empty.log"
+            log_empty.write_text("", encoding="utf-8")
+            tc.assert_equal(r_cls._classify_render_failure(log_empty)
+                            .get("category"), "unknown",
+                            "C4c 日志为空归 unknown")
+
+            orig_content = _pr._render_content_status
+            _pr._render_content_status = lambda p: (gs.PASS, "Frame content OK")
+            try:
+                def run_scenario(tag, plan, pre_reused=True, seed_stale_retry=False):
+                    sdir = tmp / f"sc_{tag}"
+                    sdir.mkdir()
+                    render_raw = sdir / "render_raw.mp4"
+                    r = _pr.PipelineRunner.__new__(_pr.PipelineRunner)
+                    r.state = _pr.PipelineState(sdir / "state.json")
+                    if seed_stale_retry:
+                        r.state.data["render_retry"] = {"category": "stale",
+                                                        "at": "old-run"}
+                    r.force = True
+                    r.quick_fix = False
+                    r.temp_dir = sdir
+                    r.source_dir = sdir
+                    r.render_raw = render_raw
+                    r.output_file = sdir / "out.mp4"
+                    r.config_path = sdir / "case.json"
+                    r.config = {"video_duration": 10}
+                    r.env = {}
+                    r.render_rules = {"watchdog": {
+                        "enabled": True, "grace_seconds": 360,
+                        "stall_seconds": 300, "post_capture_timeout_seconds": 900}}
+                    r.audio_sync_rules = {}
+                    r._can_skip = lambda step: False
+                    r._delivery_slot_guard = lambda where: True
+                    r._pre_render_duration_consistent = lambda: True
+                    r._scene_patch_route = lambda: (False, "FULL", "no-baseline")
+                    r._record_scene_patch = lambda *a, **k: None
+                    r._render_budget_gate_ok = lambda: True
+                    r._render_env_gate_ok = lambda: True
+                    r._fingerprint = lambda step: "stable-fp"
+                    r._log_seq = 0
+                    r._current_step = None
+                    r.last_log_path = None
+                    r._RENDER_PORT_RETRY_WAIT_SECONDS = 0.05
+                    hooks = {"vac": [], "pres": [], "head": []}
+                    r._vacuum_precheck_ok = lambda: (hooks["vac"].append(1), True)[1]
+                    r._presence_note = lambda: hooks["pres"].append(1)
+                    r._vacuum_head_note = lambda: hooks["head"].append(1)
+                    r.state.data["vacuum_precheck"] = {
+                        "reused": pre_reused, "browser_launches": 2, "samples": 4,
+                        "session_mode": "session"}
+                    r.state.data["presence_check"] = {
+                        "reused": pre_reused, "browser_launches": 1, "sample_points": 7}
+                    r.state.data["vacuum_head_check"] = {
+                        "reused": pre_reused, "browser_launches": 2, "samples": 18,
+                        "session_mode": "session"}
+                    done = {"render": 0, "other": 0}
+
+                    def _run(cmd, cwd=None, env=None, desc="", attach_watchdog=None):
+                        if desc == "HyperFrames render":
+                            idx = done["render"]
+                            done["render"] += 1
+                            if idx >= len(plan):
+                                raise AssertionError("render called beyond planned attempts")
+                            spec = plan[idx]
+                            lf = sdir / f"render_attempt_{idx + 1}.log"
+                            lf.write_text(spec.get("log", ""), encoding="utf-8")
+                            r.last_log_path = lf
+                            if spec.get("ok"):
+                                render_raw.write_bytes(b"R" * 2048)
+                                return 0
+                            return int(spec.get("rc", 1))
+                        done["other"] += 1
+                        return 0
+
+                    r._run = _run
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        ok = r.step_render()
+                    return {
+                        "ok": ok, "r": r, "calls": done["render"],
+                        "other": done["other"], "hooks": hooks, "plan": plan,
+                        "out": buf.getvalue(), "raw": render_raw,
+                        "sdir": sdir,
+                    }
+
+                # 正常链：一次性成功
+                normal = run_scenario("normal", [{"ok": True, "log": ""}],
+                                      pre_reused=False, seed_stale_retry=True)
+                m_n = normal["r"].state.data.get("render_metrics", {})
+                tc.assert_true(normal["ok"] and normal["calls"] == 1,
+                               "C5 正常链一次渲染成功")
+                tc.assert_true(normal["hooks"]["vac"] == [1]
+                               and normal["hooks"]["pres"] == [1]
+                               and normal["hooks"]["head"] == [1],
+                               "C5b 正常链三类观察各跑一次")
+                tc.assert_true(normal["r"].state.data.get("render_retry") is None,
+                               "C5c 新一轮全量渲染清除上一轮恢复留痕（无失败不残留）")
+                tc.assert_true(all(k in m_n.get("phase_totals_seconds", {})
+                                   for k in ("external_render", "pre_measurement",
+                                             "state_and_backup", "recovery_wait"))
+                               and all(k in m_n.get("last_render_phases_seconds", {})
+                                       for k in ("external_render", "pre_measurement",
+                                                 "state_and_backup", "recovery_wait")),
+                               "C5d 既有 render_metrics 含四类自动区间分项")
+                tc.assert_equal(m_n.get("full_render_attempts"), 1,
+                                "C5e 渲染尝试次数=1")
+                lpm_n = m_n.get("last_pre_measurement", {})
+                tc.assert_true(lpm_n.get("vacuum_precheck_browser_launches") == 2
+                               and lpm_n.get("vacuum_precheck_samples") == 4
+                               and lpm_n.get("presence_check_browser_launches") == 1
+                               and lpm_n.get("presence_check_sample_points") == 7
+                               and lpm_n.get("vacuum_head_browser_launches") == 2
+                               and lpm_n.get("vacuum_head_samples") == 18
+                               and lpm_n.get("vacuum_head_session_mode") == "session",
+                               "C5f 正常链前置测量分项记录本次取数计数")
+
+                # 一次环境端口故障后恢复：只重试渲染入口，不重做观察
+                rec = run_scenario("recover", [
+                    {"rc": 1, "log": unsafe_text},
+                    {"ok": True, "log": ""}])
+                m_r = rec["r"].state.data.get("render_metrics", {})
+                rr = rec["r"].state.data.get("render_retry") or {}
+                tc.assert_true(rec["ok"] and rec["calls"] == 2,
+                               "C6 端口失败后仅额外重试渲染入口一次即恢复")
+                tc.assert_true(rec["hooks"]["vac"] == [1]
+                               and rec["hooks"]["pres"] == [1]
+                               and rec["hooks"]["head"] == [1],
+                               "C6b 恢复重试不重复跑三类前置观察")
+                tc.assert_equal(m_r.get("full_render_attempts"), 2,
+                                "C6c 既有成本记录计 2 次渲染尝试")
+                tc.assert_equal(rr.get("category"), "unsafe_port_page_not_started",
+                                "C6d 恢复留痕记录原失败分类")
+                tc.assert_equal(rr.get("retries_attempted"), 1,
+                                "C6e 有界重试只尝试 1 次")
+                tc.assert_true(rr.get("recovered") is True
+                               and rr.get("final_exit_code") == 0
+                               and rr.get("max_retries") == 1,
+                               "C6f 恢复留痕标明已恢复且重试上限=1")
+                orig = rr.get("original_failure") or {}
+                log1 = rec["sdir"] / "render_attempt_1.log"
+                tc.assert_true(orig.get("attempt") == 1
+                               and orig.get("exit_code") == 1
+                               and orig.get("log_path") == str(log1)
+                               and log1.is_file()
+                               and log1.read_text(encoding="utf-8") == unsafe_text,
+                               "C6g 原失败与原始日志完整保留")
+                tc.assert_true("unsupported" in str(rr.get("renderer_port_control", "")),
+                               "C6h 如实登记外部渲染器无端口控制面边界")
+                ph = m_r.get("phase_totals_seconds", {})
+                lph = m_r.get("last_render_phases_seconds", {})
+                tc.assert_true(ph.get("external_render", 0) > 0
+                               and lph.get("external_render", 0) > 0
+                               and ph.get("recovery_wait", 0) > 0
+                               and lph.get("recovery_wait", 0) > 0
+                               and ph.get("pre_measurement", 0) >= 0
+                               and ph.get("state_and_backup", 0) >= 0,
+                               "C6i 分项耗时按实测写入（外部渲染/恢复等待非零）")
+                lpm = m_r.get("last_pre_measurement", {})
+                tc.assert_true(lpm.get("vacuum_precheck_reused") is True
+                               and lpm.get("vacuum_precheck_browser_launches") == 0
+                               and lpm.get("vacuum_precheck_samples") == 0
+                               and lpm.get("presence_check_reused") is True
+                               and lpm.get("presence_check_browser_launches") == 0
+                               and lpm.get("presence_check_sample_points") == 0
+                               and lpm.get("vacuum_head_reused") is True
+                               and lpm.get("vacuum_head_browser_launches") == 0
+                               and lpm.get("vacuum_head_samples") == 0
+                               and lpm.get("vacuum_head_session_mode") == "session",
+                               "C6j 复用观察在前置测量分项记零本次取数并保留复用标记")
+                tc.assert_true("vacuum_precheck_seconds" in lpm
+                               and "presence_check_seconds" in lpm
+                               and "vacuum_head_seconds" in lpm,
+                               "C6k 前置测量分项含三个工具各自耗时")
+
+                # 端口故障连续两次：达到上限即停，不无限重启
+                exh = run_scenario("exhaust", [
+                    {"rc": 1, "log": unsafe_text},
+                    {"rc": 1, "log": unsafe_text},
+                    {"ok": True, "log": ""}])
+                rr_e = exh["r"].state.data.get("render_retry") or {}
+                tc.assert_true(not exh["ok"] and exh["calls"] == 2
+                               and rr_e.get("retries_attempted") == 1
+                               and rr_e.get("recovered") is False
+                               and rr_e.get("final_exit_code") == 1
+                               and rr_e.get("max_retries") == 1,
+                               "C7 端口失败重试有界（最多 1 次后按失败收场）")
+
+                # 中途浏览器退出：不套用端口恢复
+                mid = run_scenario("mid", [
+                    {"rc": 1, "log": unsafe_text + "Target closed\n"},
+                    {"ok": True, "log": ""}])
+                rr_m = mid["r"].state.data.get("render_retry") or {}
+                tc.assert_true(not mid["ok"] and mid["calls"] == 1
+                               and rr_m.get("category") == "browser_exit_mid_render"
+                               and rr_m.get("retries_attempted") == 0,
+                               "C8 中途浏览器退出不触发端口重试")
+
+                # 内容失败：不套用端口恢复
+                cf = run_scenario("content", [
+                    {"rc": 1, "log": "CONTENT INVALID: blank frames\n"},
+                    {"ok": True, "log": ""}])
+                rr_c = cf["r"].state.data.get("render_retry") or {}
+                tc.assert_true(not cf["ok"] and cf["calls"] == 1
+                               and rr_c.get("category") == "content_failure"
+                               and rr_c.get("retries_attempted") == 0,
+                               "C9 内容失败不触发端口重试")
+
+                # 其他失败：不泛化重试
+                oth = run_scenario("other", [
+                    {"rc": 1, "log": "Error: unrelated failure\n"},
+                    {"ok": True, "log": ""}])
+                rr_o = oth["r"].state.data.get("render_retry") or {}
+                tc.assert_true(not oth["ok"] and oth["calls"] == 1
+                               and rr_o.get("category") == "other"
+                               and rr_o.get("retries_attempted") == 0,
+                               "C10 其他失败不泛化网络重试")
+            finally:
+                _pr._render_content_status = orig_content
+
+            # 完工报告透出（既有 render_cost 与 data_sources.render_retry；缺键不造节）
+            with tempfile.TemporaryDirectory() as td_rep:
+                trep = Path(td_rep)
+                video = trep / "v.mp4"
+                video.write_bytes(b"\x00" * 100000)
+
+                def run_report(state_obj, tag):
+                    sf = trep / f"state_{tag}.json"
+                    sf.write_text(json.dumps(state_obj, ensure_ascii=False),
+                                  encoding="utf-8")
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        return generate_report(
+                            project_name=f"CaseA4_{tag}",
+                            video_file=str(video),
+                            subtitle_file=None,
+                            state_file=str(sf))
+
+                base_steps = {"steps": {
+                    s: {"status": "passed", "completed": "2026-12-18T10:00:00"}
+                    for s in ("preflight", "tts", "timeline", "render", "verify",
+                              "postprocess")}}
+                m_r_dump = json.loads(json.dumps(
+                    rec["r"].state.data.get("render_metrics", {})))
+                rr_dump = json.loads(json.dumps(
+                    rec["r"].state.data.get("render_retry", {})))
+                full_state = dict(base_steps)
+                full_state["render_metrics"] = m_r_dump
+                full_state["render_retry"] = rr_dump
+                ds = run_report(full_state, "full")["data_sources"]
+                rc_cost = ds.get("render_cost", {})
+                tc.assert_true("phase_totals_seconds" in rc_cost
+                               and "last_render_phases_seconds" in rc_cost
+                               and "last_pre_measurement" in rc_cost,
+                               "D1 报告 render_cost 透出自动区间分项")
+                tc.assert_equal(rc_cost.get("phase_totals_seconds"),
+                                m_r_dump.get("phase_totals_seconds"),
+                                "D1b 报告分项读数与 state 同源")
+                tc.assert_equal(ds.get("render_retry", {}).get("retries_attempted"), 1,
+                                "D2 报告 data_sources.render_retry 透出恢复留痕")
+                legacy_state = dict(base_steps)
+                legacy_state["render_metrics"] = {
+                    "full_render_attempts": 1, "full_render_total_seconds": 12.0,
+                    "scene_patch_attempts": 0, "scene_patch_hits": 0,
+                    "watchdog_kills": 0}
+                ds_l = run_report(legacy_state, "legacy")["data_sources"]
+                rc_l = ds_l.get("render_cost", {})
+                tc.assert_true(all(k not in rc_l for k in (
+                    "phase_totals_seconds", "last_render_phases_seconds",
+                    "last_pre_measurement"))
+                               and "render_retry" not in ds_l,
+                               "D3 旧 state 缺键不误造分项/恢复节（向后兼容）")
+
+        tc.mark_passed()
+    except Exception as e:
+        import traceback
+        tc.mark_failed("a4 observation cost and retry reuse error: "
+                       + str(e) + "\n" + traceback.format_exc())
+    return tc
+
+
 class RegressionTestRunner:
 
     """回归测试运行器"""    
@@ -23657,10 +28597,12 @@ class RegressionTestRunner:
             test_chapter_bar_structure_consistency,
             test_text_punct_scan,
             test_bar_overflow_gate_adjudicates_container_overflow,
+            test_cue_reveal_sync_gate,
             test_stream_wrapper_keepalive_chain,
             test_fingerprint_registry_matches_reading_face,
             test_single_source_and_repo_hygiene,
             test_mutation_matrix_engine_adjudicates_its_own_criteria,
+            test_isolation_sandbox_manifest_derives_from_readset,
             test_managed_names_reject_path_values_at_concat_face,
             test_timeline_zero_based_scene_id_resolution,
             test_sentence_pause_cut_point_and_cache_invalidation,
@@ -23687,6 +28629,7 @@ class RegressionTestRunner:
             test_pause_insert_energy_gate,
             test_visual_form_declaration_collision,
             test_failed_qa_slot_quarantined,
+            test_quarantine_release_lock_scope,
             test_layout_fullness_descriptive_face,
             test_atomic_write_and_heartbeat_survive_reader_race,
             test_transition_occlusion_gate,
@@ -23705,6 +28648,14 @@ class RegressionTestRunner:
             test_content_facts_visual_bindings,
             test_scene_overflow_wired_before_render,
             test_delivery_acceptance_mode_decoupling,
+            test_a1_delivery_recovery_real_report_chain,
+            test_a1_m2_after_unmeasurable_retract,
+            test_a1_m2_identity_mismatch_retract,
+            test_preflight_project_identity_resolution,
+            test_r5_composition_size_four_state_adjudication,
+            test_timeline_driver_and_missing_asset_gate,
+            test_a3_cue_intent_evidence_and_match_contract,
+            test_a4_observation_cost_and_retry_reuse,
         ]
         self.results = []
     
@@ -26321,7 +31272,7 @@ html,body{{margin:0;background:#f6f2e9;}}
 .scene{{position:absolute;top:0;left:0;width:1080px;height:1920px;overflow:hidden;}}
 .sc{{position:absolute;top:100px;left:0;right:0;bottom:100px;overflow:hidden;background:#fff;}}
 </style></head><body>
-<div id="scene1" class="scene" data-scene-id="s1"><div class="sc">{inner}</div></div>
+<div id="scene1" class="scene" data-scene-id="s1" data-width="1080" data-height="1920"><div class="sc">{inner}</div></div>
 <script>var S=[{{scene_id:1,start:0,end:10,dur:10,type:"gsap",cover:false}}];
 {driver}</script>
 </body></html>"""
@@ -26339,7 +31290,7 @@ html,body{margin:0;background:#f6f2e9;}
 .scene{position:absolute;top:0;left:0;width:1080px;height:1920px;overflow:hidden;}
 .sc{position:absolute;top:0;left:0;right:0;bottom:0;overflow:hidden;background:#fff;}
 </style></head><body>
-<div id="scene1" class="scene" data-scene-id="s1"><div class="sc">
+<div id="scene1" class="scene" data-scene-id="s1" data-width="1080" data-height="1920"><div class="sc">
 <div style="position:absolute;left:0;right:0;top:0px;height:1919px;background:#eee;"></div>
 <div id="mover" style="position:absolute;left:0;right:0;top:1904px;height:16px;background:#333;transform:translateY(16px);"></div>
 </div></div>
@@ -28120,7 +33071,7 @@ def test_presence_check_names_dead_blocks() -> RegressionTestCase:
         tc.assert_true("N/A" not in linesB5 and "死块 0" not in linesB5,
                        "B5b 点名态不得被拼成干净读数")
         try:
-            pc.probe_rows = lambda chrome, probe: [{"error": "probe-no-marker"}]
+            pc.probe_rows = lambda chrome, probe, size: [{"error": "probe-no-marker"}]
             rB6 = pc.measure(demo)
         finally:
             pc.probe_rows = saved_rows
@@ -30300,9 +35251,11 @@ tl.to("#e",{opacity:1},T.s2+cue('s2','锚词',1.5));
             miss_head = next((ln.strip() for ln in miss_lines
                               if "[CHOREO-PREVIEW]" in ln), "")
             tc.assert_true("untested" in miss and "不在位" in miss["untested"],
-                           f"B3 HTML 读不回须点名不在位：{miss}")
+                           f"B3 HTML 读不回须点名不在位：untested={bool(miss.get('untested'))} "
+                           f"named={'不在位' in miss.get('untested', '')}")
             tc.assert_true("UNTESTED" in miss_head and "不在位" in miss_head,
-                           f"B4 首行须显形读不回（子面随行不得替首行洗白）：{miss_head}")
+                           f"B4 首行须显形读不回（子面随行不得替首行洗白）："
+                           f"head_untested={'UNTESTED' in miss_head} named={'不在位' in miss_head}")
 
             # measure 抛异常：函数须接住并点名，不炸预览
             saved_measure = cp.measure
@@ -31000,7 +35953,8 @@ def test_box_overlap_glyph_coverage_adjudication() -> RegressionTestCase:
             return str(fp)
 
         r, why = ip.load_box_overlap_rules(str(tmp / "nope.json"))
-        tc.assert_true(r is None and "缺失" in why, f"E1 缺文件：{why}")
+        tc.assert_true(r is None and "缺失" in why,
+                       f"E1 缺文件：r_none={r is None} named={'缺失' in why}")
         r, why = ip.load_box_overlap_rules(write_rules("{not json"))
         tc.assert_true(r is None and "不可解析" in why, f"E2 坏 JSON：{why}")
         r, why = ip.load_box_overlap_rules(write_rules({"text_fit": {}}))
@@ -32446,7 +37400,7 @@ def test_delivery_acceptance_mode_decoupling() -> RegressionTestCase:
                 audit_failure._sync_subtitle_source_section = lambda: "未建"
                 audit_failure._render_metrics = lambda: {"delivery_round_attempts": 0}
                 quarantined = []
-                audit_failure._quarantine_failed_slot = lambda path, result: quarantined.append(result)
+                audit_failure._quarantine_failed_slot = lambda path, result, extra=None: quarantined.append(result)
                 def failed_audit(cmd, cwd, desc):
                     set_report(audit={"passed": False, "dimensions": ["malformed"]})
                     return 0
@@ -32504,7 +37458,7 @@ def test_delivery_acceptance_mode_decoupling() -> RegressionTestCase:
                     invalid_runner._sync_subtitle_source_section = lambda: "未建"
                     invalid_runner._render_metrics = lambda: {"delivery_round_attempts": 0}
                     invalid_quarantine = []
-                    invalid_runner._quarantine_failed_slot = lambda path, result: invalid_quarantine.append(result)
+                    invalid_runner._quarantine_failed_slot = lambda path, result, extra=None: invalid_quarantine.append(result)
                     def rewrite_invalid(cmd, cwd, desc, content=report_bytes):
                         report.write_bytes(content)
                         return 0
@@ -33053,6 +38007,4139 @@ def test_delivery_acceptance_mode_decoupling() -> RegressionTestCase:
         import traceback
         tc.mark_failed("delivery_acceptance_mode_decoupling error: " + str(e)
                        + "\n" + traceback.format_exc())
+    return tc
+
+
+def test_a1_delivery_recovery_real_report_chain() -> RegressionTestCase:
+    """用例：A1 交付恢复最小链的真实报告复验（2026-12-08 第 2 批补验）。
+
+    存在理由：第 2 批的"9 项通过"建立在两处替身上——报告由 `dump_report3` 合成、
+    `_fingerprint` 固定为 `stable`，且只直接调 `step_completion_report()`。本用例在隔离
+    夹具内改走**生产入口**（`PipelineRunner.run()`，不传 `--step`），让真实报告命令
+    （`generate_completion_report.py --audit` 子进程）、真实指纹与真实缓存裁定、真实
+    登记/核销/归并函数全部上场；媒体取隔离夹具内由 ffmpeg 现造的非业务合成合格
+    媒体（非 TTS/非渲染），并由生产 `_final_media_qa()` 真实测量产出 `media_qa_final`
+    （2026-12-18 第8批；旧夹具 compiler-test.mp4 真实终检为 FAIL，不再是合格媒体前提）。
+
+    四段：A 缺资料轮 → B 补齐恢复 → C 同一入口重复执行 → D 隔离副本上的反例。
+    本用例不写报告、不写六维、不写交付状态：全部结论读生产写出的文件。
+
+    2026-12-08 第 2 批补验追加六段（全部走同一生产入口 + 真实报告子进程，失败一律由
+    **外部条件**造成，不替换登记／核销／归并任何生产函数）：
+      E 发布前拒绝（候选带终检红项留痕）｜F 改挂拒绝（报告原子写临时名被占成目录）
+      G 登记写失败（台账原子写临时名被占成目录）｜H 状态投影回退（旧 state 字节，**非**写失败）
+      I 既有保护（槽位上已有一支台账在册的同名成片）｜J 错名归因（同层只有建错名的说明）
+    另有一段 K：completion_report 缓存出口的归因实验（只出结论，不改生产代码）。
+
+    2026-12-08 续验（本用例第二版）：
+      · 缺件一律落具名断言：摘掉 `--delivery-target` 时 B 轮不发布，B4/B5、C4/C5 等
+        以 `_sha_opt`／`_stat_ns_opt` 判在位，不再在取数处抛异常把用例掐断；
+      · `Hw` 真实状态写失败：以生产日志落盘为同步点，把 `pipeline_state.json.tmp`
+        占成目录，让收尾那一笔真实抛 OSError，再移除故障验证恢复；`H` 降级为
+        "状态投影回退"，不充当写失败证据；
+      · 缓存归因改用成功轮（B）与重复轮（C）的**实际状态差量**，逐字段用真实
+        `_fingerprint` 复算，保留完整差量与还原核对；不固定指纹、不改通过态。
+
+    停止条件内建：每轮进 `run()` 前先读 `_earliest_rerun_step()`，若最早失效步不在
+    安全名单（completion_report／delivery）内即中止，**绝不进入会触发 TTS/渲染的路径**。
+    """
+    tc = RegressionTestCase(
+        "a1_delivery_recovery_real_report_chain",
+        "缺资料→补齐→重复执行→反例：真实报告命令、真实指纹/缓存、真实非业务测试媒体",
+    )
+    try:
+        import contextlib as _ctl
+        import copy as _copy
+        import hashlib as _hl
+        import io as _io
+        import json as _json
+        import os as _os
+        import re as _re
+        import shutil as _sh
+        import subprocess as _sp
+        import tempfile as _tf
+        import threading as _th
+        import time as _time
+        from datetime import datetime as _dt, timedelta as _td
+        from pathlib import Path as _P
+        import pipeline_runner as _pr
+        import _script_env as _sea
+        import enhance_video_audio as _eva
+
+        real_root = _P(_pr.ROOT)
+        ev = _P(_os.environ.get("A1_CHAIN_EVIDENCE_DIR")
+                or (real_root / "过程产物" / "临时产物" / "_取证"
+                    / f"A1真实报告恢复最小链_{_dt.now().strftime('%Y%m%d_%H%M%S')}"))
+        ev.mkdir(parents=True, exist_ok=True)
+        fx = ev / "chain_fixture"
+        fx.mkdir(parents=True, exist_ok=True)
+
+        # 2026-12-18 第8批：A1 链的“合格媒体”改为真实终检产出（不再预置 media_qa_final）。
+        # 旧夹具媒体 compiler-test.mp4 经真实 media_qa_gate 实测为 FAIL（20.8-43.0s
+        # 黑场与字幕重叠）+3 项 UNTESTED，不能充当“媒体合格”前提。这里在证据目录内
+        # 用 ffmpeg 现造非业务合成夹具（非 TTS/非渲染），供真实 _final_media_qa() 测量。
+        def _make_qualified_media():
+            qdir = ev / "qualified_media"
+            qdir.mkdir(parents=True, exist_ok=True)
+            mp4 = qdir / "合格媒体样本.mp4"
+            srt_p = qdir / "合格媒体样本.srt"
+            if mp4.exists() and srt_p.exists():
+                return mp4, srt_p
+            import math as _math
+            import wave as _wave
+            srt_p.write_text(
+                "1\n00:00:00,500 --> 00:00:01,900\n第一段测试旁白内容\n\n"
+                "2\n00:00:02,500 --> 00:00:03,900\n第二段测试旁白内容\n\n"
+                "3\n00:00:04,500 --> 00:00:05,900\n第三段测试旁白内容\n\n"
+                "4\n00:00:06,500 --> 00:00:07,900\n第四段测试旁白内容\n\n"
+                "5\n00:00:08,500 --> 00:00:09,900\n第五段测试旁白内容\n\n",
+                encoding="utf-8")
+            _ff = _sh.which("ffmpeg")
+            if not _ff:
+                raise AssertionError("ffmpeg 不在 PATH，无法生成合格媒体夹具")
+            wav = qdir / "_synth_audio.wav"
+            sr, dur = 44100, 10.4
+            with _wave.open(str(wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                frames = bytearray()
+                for i in range(int(sr * dur)):
+                    t = i / sr
+                    inside = (0.6 <= (t % 2) <= 1.8) and t < 10.0
+                    v = int(16000 * _math.sin(2 * _math.pi * 440 * t)) if inside else 0
+                    frames += int(v).to_bytes(2, "little", signed=True)
+                wf.writeframes(bytes(frames))
+            _r = _sp.run([_ff, "-y", "-f", "lavfi", "-i",
+                          "testsrc2=size=640x360:rate=25:duration=10.4",
+                          "-i", str(wav), "-map", "0:v:0", "-map", "1:a:0",
+                          "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                          "-b:v", "900k", "-minrate", "900k", "-maxrate", "900k",
+                          "-bufsize", "1800k", "-c:a", "aac", "-b:a", "128k",
+                          "-t", "10.4", str(mp4)], capture_output=True, timeout=180)
+            if _r.returncode != 0 or not mp4.exists():
+                raise AssertionError("合格媒体夹具生成失败")
+            return mp4, srt_p
+
+        media_src, srt_src = _make_qualified_media()
+        other_media_src = real_root / "成果文件" / "_测试产物隔离" / "scene-patch-test.mp4"
+        if not other_media_src.exists():
+            other_media_src = ev / "qualified_media" / "反例替换媒体.mp4"
+            if not other_media_src.exists():
+                _ff2 = _sh.which("ffmpeg")
+                if not _ff2:
+                    raise AssertionError("ffmpeg 不在 PATH，无法生成反例替换媒体")
+                _r2 = _sp.run([_ff2, "-y", "-f", "lavfi", "-i",
+                               "testsrc2=size=640x360:rate=25:duration=2.0",
+                               "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                               "-b:v", "900k", "-minrate", "900k", "-maxrate", "900k",
+                               "-bufsize", "1800k", str(other_media_src)],
+                              capture_output=True, timeout=180)
+                if _r2.returncode != 0 or not other_media_src.exists():
+                    raise AssertionError("反例替换媒体夹具生成失败")
+
+        _GLOBALS = ("ROOT", "OUTPUT_DIR", "DELIVERY_REGISTRY", "LOG_DIR",
+                    "HTML_BASE", "TEMP_BASE")
+        saved_globals = {k: getattr(_pr, k) for k in _GLOBALS}
+        _pr.ROOT = fx
+        _pr.OUTPUT_DIR = fx / "成果文件" / "视频"
+        _pr.DELIVERY_REGISTRY = fx / "成果文件" / "交付登记.json"
+        _pr.LOG_DIR = fx / "过程产物" / "日志"
+        _pr.HTML_BASE = fx / "程序文件" / "源码" / "hyperframes"
+        _pr.TEMP_BASE = fx / "过程产物" / "临时产物"
+
+        def _sha(p):
+            return _hl.sha256(_P(p).read_bytes()).hexdigest()
+
+        def _sha_opt(p):
+            """缺件时返回 None 而不是抛 FileNotFoundError：缺件由具名断言裁定。
+
+            2026-12-08 续验：摘掉 `--delivery-target` 时 B 轮不发布，旧写法在 C 轮
+            `slot.stat()` 处抛异常把用例掐断，后续独立场景全部不执行。缺件形态必须
+            落成"某条具名断言红"，不得靠外层捕获异常收束。
+            """
+            try:
+                return _hl.sha256(_P(p).read_bytes()).hexdigest()
+            except OSError:
+                return None
+
+        def _stat_ns_opt(p):
+            try:
+                return _P(p).stat().st_mtime_ns
+            except OSError:
+                return None
+
+        def _read_json(p):
+            return _json.loads(_P(p).read_text(encoding="utf-8"))
+
+        def _read_json_opt(p):
+            try:
+                return _json.loads(_P(p).read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, _json.JSONDecodeError):
+                return None
+
+        _MISSING = object()
+
+        def _state_diff(a, b, prefix=None):
+            """两份 state 的递归差量（列表作整体比较；返回 [(path, a_val, b_val)]）。
+
+            缺键与 null 必须显式区分：C 轮重跑 delivery 步会补出 `error: null`，
+            若按 `a.get(k)` 取值，缺键与 None 相等而被漏记，摘要复算就会对不上
+            （本轮 Kc6 首跑即被这条抓出，非夹具问题）。
+            """
+            prefix = list(prefix or [])
+            out = []
+            if isinstance(a, dict) and isinstance(b, dict):
+                for k in sorted(set(a) | set(b)):
+                    av = a[k] if k in a else _MISSING
+                    bv = b[k] if k in b else _MISSING
+                    if av is _MISSING or bv is _MISSING:
+                        out.append((tuple(prefix + [k]), av, bv))
+                        continue
+                    out.extend(_state_diff(av, bv, prefix + [k]))
+                return out
+            if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+                for i, (x, y) in enumerate(zip(a, b)):
+                    if isinstance(x, dict) and isinstance(y, dict):
+                        out.extend(_state_diff(x, y, prefix + [i]))
+                        continue
+                    if _json.dumps(x, ensure_ascii=False, sort_keys=True) != \
+                            _json.dumps(y, ensure_ascii=False, sort_keys=True):
+                        out.append((tuple(prefix + [i]), x, y))
+                return out
+            if _json.dumps(a, ensure_ascii=False, sort_keys=True) != \
+                    _json.dumps(b, ensure_ascii=False, sort_keys=True):
+                out.append((tuple(prefix), a, b))
+            return out
+
+        def _registry_entries(video_name, project):
+            p = _pr.DELIVERY_REGISTRY
+            if not p.exists():
+                return []
+            data = _read_json(p)
+            return [e for e in data.get("deliveries", [])
+                    if isinstance(e, dict) and e.get("video") == video_name
+                    and e.get("project") == project]
+
+        def _log_snapshot():
+            return set(_pr.LOG_DIR.glob("*.log")) if _pr.LOG_DIR.exists() else set()
+
+        def _new_calls(before):
+            recs = []
+            for f in sorted(_log_snapshot() - before):
+                try:
+                    lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                cmd = lines[0][2:] if lines and lines[0].startswith("$ ") else ""
+                cwd = lines[1][2:] if len(lines) > 1 and lines[1].startswith("# cwd:") else ""
+                tail = next((ln for ln in reversed(lines) if ln.startswith("# finished:")), "")
+                recs.append({"log": f.name, "cmd": cmd, "cwd": cwd, "tail": tail})
+            return recs
+
+        def build_project(name, tamper=False, red_mark=None, pre_deliver=False,
+                          prepopulate_delivery=True):
+            """造一个只缺交付资料的隔离项目：真实封存候选 + 真实指纹登记的 state。
+
+            `red_mark` / `pre_deliver` 是本轮新增的两条**外部前置**（2026-12-08 第 2 批补验）：
+            前者把终检红项留痕写进 state（发布点据此自拒），后者先在槽位上立一支"台账在册
+            的已交付成片"（既有保护腿）。两者都不替换任何生产函数。
+            `prepopulate_delivery=False`（2026-12-18 第4批）：不预置 delivery 步记录，用于
+            锁定「全新生命周期下 delivery 跑在发布之前、槽位为空」的根因修复。
+            """
+            video_name, srt_name = f"{name}.mp4", f"{name}.srt"
+            cfg_path = fx / f"cfg_{name}.json"
+            cfg_path.write_text(_json.dumps({
+                "paths": {"html_project": name, "temp_subdir": f"{name}_audio",
+                          "video_name": video_name, "subtitle_name": srt_name},
+                "video_duration": 10.4,
+                "tts_enabled": True,
+                "fps": 25,
+                "resolution": "640x360",
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            (_pr.HTML_BASE / name).mkdir(parents=True, exist_ok=True)
+            (_pr.HTML_BASE / name / "index.html").write_text(
+                "<!doctype html><html><body>A1 夹具</body></html>", encoding="utf-8")
+            _pr.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            (_pr.ROOT / "成果文件" / "字幕").mkdir(parents=True, exist_ok=True)
+            _sh.copyfile(srt_src, _pr.ROOT / "成果文件" / "字幕" / srt_name)
+
+            r = _pr.PipelineRunner(cfg_path, html_project=name, gate_mode="render",
+                                   acceptance_mode="production")
+            r.temp_dir.mkdir(parents=True, exist_ok=True)
+            # render_raw 取 ≤2s 的真实片段：`inspect_frame_content` 对 ≤2s 判 NOT_APPLICABLE，
+            # 不抽帧、不落系统临时目录（本用例不制造证据目录外的写入）。
+            _ff = _sh.which("ffmpeg")
+            if not _ff:
+                raise AssertionError("ffmpeg 不在 PATH，无法造 render_raw 夹具")
+            _r = _sp.run([_ff, "-y", "-i", str(media_src), "-t", "1.0",
+                          "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac",
+                          str(r.render_raw)], capture_output=True, timeout=180)
+            if _r.returncode != 0 or not r.render_raw.exists():
+                raise AssertionError("render_raw 夹具生成失败")
+
+            work = r.temp_dir / "postprocess_product.mp4"
+            _sh.copyfile(media_src, work)          # 新 mtime ＝ 本轮写出时刻
+            cand = _sea.delivery_candidate_path(r.temp_dir, video_name)
+            cand.parent.mkdir(parents=True, exist_ok=True)
+            with _ctl.redirect_stdout(_io.StringIO()):
+                sealed = _eva._commit_delivery_slot(work, cand, r.temp_dir, stage="candidate")
+            if not sealed:
+                raise AssertionError("候选封存失败（生产落槽函数返回 False）")
+            marker = _read_json(r.temp_dir / _sea.DELIVERY_COMMIT_MARKER)
+            sealed_at = marker.get("sealed_at")
+            art = {"path": str(cand), "size_bytes": cand.stat().st_size, "sha256": _sha(cand)}
+            slot_path = _pr.OUTPUT_DIR / video_name
+
+            # 2026-12-18 第8批：media_qa_final 由真实生产终检 _final_media_qa() 在候选位产出，
+            # 替换旧夹具预置 dict（“合格媒体”从夹具声明变为真实测量）。
+            import media_qa_gate as _mq
+            _srt_entries = _mq.parse_srt(str(_pr.ROOT / "成果文件" / "字幕" / srt_name))
+            (r.temp_dir / "_subtitle_timestamp_source.json").write_text(_json.dumps({
+                "subtitle_file": srt_name,
+                "srt_entries": len(_srt_entries),
+                "scenes": [{"scene_id": f"s{i+1}", "source": "asr_forced", "segments": 1}
+                           for i in range(5)],
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            st = r.state
+            st.data.setdefault("steps", {})
+            t0 = _dt.fromisoformat(sealed_at)
+            pp_started = (t0 - _td(seconds=5)).isoformat()
+            pp_completed = (t0 + _td(seconds=1)).isoformat()
+            for step in ["preflight", "tts", "timeline", "preview", "render", "verify",
+                         "visual_check"]:
+                st.data["steps"][step] = {
+                    "status": "passed", "started": pp_started, "completed": pp_completed,
+                    "input_fingerprint": r._fingerprint(step),
+                }
+            st.save()
+            r.state.mark_started("postprocess")
+            with _ctl.redirect_stdout(_io.StringIO()):
+                _qa_ok = r._final_media_qa()
+            if not _qa_ok:
+                raise AssertionError("真实终检未通过：合格媒体夹具未产出 media_qa_final")
+            st.mark_completed("postprocess", r._fingerprint("postprocess"))
+            _qa_ver = ((st.data.get("verifications") or {}).get("media_qa_final") or {})
+            if "qualified_media" not in evidence:
+                evidence["qualified_media"] = {
+                    "method": "PipelineRunner._final_media_qa() 真实测量隔离夹具候选",
+                    "video_name": video_name,
+                    "verdict": _qa_ver.get("verdict"),
+                    "status_counts": _qa_ver.get("status_counts"),
+                    "passed": _qa_ver.get("passed"),
+                    "measured_artifact_sha256":
+                        ((_qa_ver.get("measured_artifact") or {}).get("sha256")),
+                    "candidate_sha256": art["sha256"],
+                }
+
+            if pre_deliver:
+                # 既有保护腿：槽位上先站一支"台账在册的已交付成片"，本轮候选件不得覆盖它。
+                _sh.copyfile(media_src, slot_path)
+                _reg = {"deliveries": []}
+                if _pr.DELIVERY_REGISTRY.exists():
+                    _reg = _read_json(_pr.DELIVERY_REGISTRY)
+                _reg.setdefault("deliveries", []).append({
+                    "video": video_name, "subtitle": srt_name, "project": name,
+                    "config": cfg_path.name, "duration_seconds": 10.4,
+                    "bytes": slot_path.stat().st_size, "sha256": _sha(slot_path),
+                    "report_status": "VALIDATED", "source": "pipeline",
+                    "delivered_at": "2026-12-01T10:00:00",
+                })
+                _pr.DELIVERY_REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+                _pr.DELIVERY_REGISTRY.write_text(
+                    _json.dumps(_reg, ensure_ascii=False, indent=2), encoding="utf-8")
+            if tamper:                              # 反例：封存后换掉候选字节
+                _sh.copyfile(other_media_src, cand)
+
+            if prepopulate_delivery:
+                st.data["steps"]["delivery"] = {
+                    "status": "passed", "started": pp_started, "completed": pp_completed,
+                    "input_fingerprint": r._fingerprint("delivery"),
+                }
+            st.data["verifications_expected"] = ["media_qa_final"]
+            if red_mark:
+                st.data["delivery_candidate"] = {"publishable": False, "reason": red_mark}
+            st.save()
+            return {"name": name, "cfg": cfg_path, "video_name": video_name,
+                    "srt_name": srt_name, "artifact": art, "sealed_at": sealed_at,
+                    "temp_dir": r.temp_dir, "state_path": r.state.path, "slot": slot_path,
+                    "notes": _pr.ROOT / "成果文件" / f"交付说明_{name}.md"}
+
+        # 安全闸白名单：只有这几步不会触发 TTS／渲染／媒体后处理。缺资料恢复轮实测最早
+        # 失效步可能是 delivery（发布后槽位实物出现，delivery 步指纹随之变化），放宽到
+        # 两步不降低安全性——名单之外的任何一步仍直接中止。2026-12-18 第4批：delivery
+        # 步与输入指纹改锚被测媒体后，成功轮的重复执行实测 **全命中**（dirty=None，不跑
+        # 任何子进程）——None 同样不在 TTS/渲染路径上，纳入白名单。
+        SAFE_DIRTY = ("completion_report", "delivery", None)
+
+        def run_round(proj, expect_dirty, tag, strict=True, capture_exc=False):
+            """经生产入口跑一轮；进 run() 前先核最早失效步，偏离预期即中止。
+
+            `capture_exc` 只给"失败由真实异常表达"的段用（Hw 状态写失败）：异常类型与
+            原文被带进结果，由具名断言裁定；其余段仍让意外异常直接炸出去，不静默收编。
+            每轮记录子进程真实退出码（日志尾行 `exit_code:`），不用外层 shell 码代替。
+            """
+            r = _pr.PipelineRunner(proj["cfg"], html_project=proj["name"],
+                                   gate_mode="render", acceptance_mode="production")
+            with _ctl.redirect_stdout(_io.StringIO()):
+                dirty, reason = r._earliest_rerun_step()
+            if dirty not in SAFE_DIRTY:
+                raise AssertionError(
+                    f"{tag} 安全闸：最早失效步为 {dirty!r}（{reason}），不在安全名单 "
+                    f"{SAFE_DIRTY} 内；本轮拒绝进入会触发 TTS/渲染的路径")
+            if strict and dirty != expect_dirty:
+                raise AssertionError(
+                    f"{tag} 安全闸：最早失效步为 {dirty!r}（{reason}），预期 {expect_dirty!r}；"
+                    "本轮拒绝进入会触发 TTS/渲染的路径")
+            before = _log_snapshot()
+            buf = _io.StringIO()
+            rc = 0
+            exc = None
+            with _ctl.redirect_stdout(buf):
+                try:
+                    r.run()
+                except SystemExit as exc_obj:
+                    rc = exc_obj.code if isinstance(exc_obj.code, int) else 1
+                except BaseException as exc_obj:
+                    if not capture_exc:
+                        raise
+                    exc = exc_obj
+            try:
+                if getattr(r, "lock", None) is not None:
+                    r.lock.release()
+            except Exception:
+                pass
+            (ev / f"{tag}.stdout.txt").write_text(buf.getvalue(), encoding="utf-8")
+            calls = _new_calls(before)
+            for c in calls:
+                m = _re.search(r"exit_code:\s*(-?\d+)", c.get("tail") or "")
+                c["exit_code"] = int(m.group(1)) if m else None
+            return {"runner": r, "rc": rc, "dirty": dirty, "reason": reason,
+                    "calls": calls, "exc": exc}
+
+        evidence = {"evidence_dir": str(ev), "fixture_root": str(fx),
+                    "real_root": str(real_root),
+                    "module_sources": {"pipeline_runner": _pr.__file__,
+                                       "enhance_video_audio": _eva.__file__,
+                                       "_script_env": _sea.__file__,
+                                       "scripts_dir": str(_pr.SCRIPTS)},
+                    "system_temp_dir": _tf.gettempdir(), "rounds": {}}
+
+        try:
+            main = build_project("A1恢复夹具")
+            cand = _P(main["artifact"]["path"])
+            slot = _pr.OUTPUT_DIR / main["video_name"]
+            report_path = _pr.TEMP_BASE / "A1恢复夹具_audio" / "completion_report.json"
+            cand_mtime_ns = cand.stat().st_mtime_ns
+
+            # ── A 缺资料轮 ──
+            a = run_round(main, "completion_report", "A_缺资料")
+            rep_a = _read_json_opt(report_path)
+            if rep_a is not None:
+                (ev / "A_report.json").write_text(
+                    _json.dumps(rep_a, ensure_ascii=False, indent=2), encoding="utf-8")
+            _audit_a = (rep_a or {}).get("audit") or {}
+            d6_a = ((_audit_a.get("dimensions") or {}).get("delivery_notes_consistency")
+                    or {})
+            tc.assert_equal(a["rc"], 1, "A1 缺资料轮生产入口判失败（真实退出码）")
+            tc.assert_true(_audit_a.get("passed") is False,
+                           "A2 真报告的六维审计判未通过（不是测试写死）")
+            tc.assert_true(d6_a.get("passed") is False
+                           and main["notes"].name in str(d6_a.get("evidence") or ""),
+                           f"A3 失败维可定位到缺失的交付说明：{d6_a.get('evidence')}")
+            tc.assert_true(cand.exists()
+                           and _sha_opt(cand) == main["artifact"]["sha256"],
+                           "A4 候选字节原样保留（未搬走、未换件）")
+            tc.assert_true(not slot.exists(), "A5 交付槽位仍空")
+            tc.assert_equal(_registry_entries(main["video_name"], main["name"]), [],
+                            "A6 无新增交付登记")
+            tc.assert_true(len(a["calls"]) == 1
+                           and "generate_completion_report.py" in a["calls"][0]["cmd"],
+                           f"A7 调用记录只有报告命令：{[c['cmd'][:60] for c in a['calls']]}")
+            _st_a = a["runner"].state.data
+            tc.assert_true("delivery_published" not in _st_a
+                           and "slot_quarantine" not in _st_a,
+                           "A9 缺资料轮既未发布也未产生隔离态")
+            evidence["rounds"]["A"] = {
+                "rc": a["rc"], "dirty": a["dirty"], "reason": a["reason"],
+                "calls": a["calls"], "audit_passed": _audit_a.get("passed"),
+                "d6_evidence": d6_a.get("evidence"), "status": (rep_a or {}).get("status"),
+                "candidate_sha256": _sha_opt(cand), "slot_exists": slot.exists(),
+            }
+
+            # ── B 补齐资料（只补资料，不搬媒体、不改 mtime、不重置 state）──
+            main["notes"].write_text("## 基本信息\n\nA1 真实报告链夹具。\n", encoding="utf-8")
+            b = run_round(main, "completion_report", "B_补齐恢复")
+            # B 轮结束后的权威 state 快照（C 轮起跑会重写磁盘上这一份，故先留证）
+            _snap_b_bytes = main["state_path"].read_bytes()
+            (ev / "B_state.json").write_bytes(_snap_b_bytes)
+            rep_b = _read_json_opt(report_path)
+            if rep_b is not None:
+                (ev / "B_report.json").write_text(
+                    _json.dumps(rep_b, ensure_ascii=False, indent=2), encoding="utf-8")
+            _audit_b = (rep_b or {}).get("audit") or {}
+            tc.assert_equal(b["rc"], 0, "B1 补齐后同一入口判成功（真实退出码）")
+            tc.assert_true(_audit_b.get("passed") is True,
+                           "B2 真报告六维审计全过（结论由生产报告命令给出）")
+            tc.assert_true(slot.exists() and not cand.exists(),
+                           "B3 发布＝同一次原子改名：候选位不留第二份副本")
+            tc.assert_true(slot.exists() and _sha_opt(slot) == main["artifact"]["sha256"],
+                           "B4 发布前后同一实物（sha256 逐字相同）")
+            tc.assert_true(slot.exists() and _stat_ns_opt(slot) == cand_mtime_ns,
+                           "B5 发布未改 mtime（未放宽容差、未倒填时间）")
+            _pub = _read_json_opt(main["temp_dir"] / _sea.DELIVERY_PUBLICATION_MARKER) or {}
+            tc.assert_true(_pub.get("identity_matched") is True
+                           and _pub.get("sealed_at") and _pub.get("published_at"),
+                           "B6 发布登记自证身份核对，并分列封存/发布时刻")
+            _ents_b = _registry_entries(main["video_name"], main["name"])
+            tc.assert_equal(len(_ents_b), 1, "B7 台账恰好一条交付身份")
+            tc.assert_true(bool(_ents_b)
+                           and _ents_b[0].get("sha256") == main["artifact"]["sha256"],
+                           "B8 台账条目绑定发布后的实物 sha")
+            _rep_node = ((rep_b or {}).get("data_sources") or {}).get("video_file") or {}
+            tc.assert_equal(_rep_node.get("sha256"), main["artifact"]["sha256"],
+                            "B9 报告结论仍属被测件（改挂只改路径归属）")
+            tc.assert_equal(_rep_node.get("path"),
+                            str(slot.resolve()) if slot.exists() else None,
+                            "B10 资格成立后才把报告交付路径改挂槽位")
+            _rb = b["runner"]
+            for _s in ("tts", "render", "postprocess"):
+                tc.assert_true(_rb._step_dirty_reason(_s) is None,
+                               f"B11 {_s} 步真实指纹未变（未被判失效）")
+            tc.assert_true(all("generate_completion_report.py" in c["cmd"] for c in b["calls"])
+                           and len(b["calls"]) == 1,
+                           f"B12 恢复轮调用记录只有报告命令：{[c['cmd'][:60] for c in b['calls']]}")
+            tc.assert_true(not any(k in c["cmd"] for c in b["calls"]
+                                   for k in ("enhance_video_audio.py", "tts", "render")),
+                           "B13 TTS／渲染／媒体后处理重做次数为 0")
+            _st_b = _rb.state.data
+            tc.assert_true("slot_quarantine" not in _st_b,
+                           "B14 收尾后无矛盾隔离留痕")
+            tc.assert_equal(_st_b.get("steps", {}).get("completion_report", {}).get("status"),
+                            "passed", "B15 完工报告步在状态里判 passed")
+            evidence["rounds"]["B"] = {
+                "rc": b["rc"], "dirty": b["dirty"], "reason": b["reason"],
+                "calls": b["calls"], "status": (rep_b or {}).get("status"),
+                "slot_sha256": _sha_opt(slot), "slot_mtime_ns": _stat_ns_opt(slot),
+                "candidate_mtime_ns_before": cand_mtime_ns,
+                "publication": _pub, "registry_entries": _ents_b,
+                "state_snapshot": "B_state.json",
+            }
+
+            # ── C 同一入口重复执行 ──
+            _pub_before = _read_json_opt(main["temp_dir"]
+                                         / _sea.DELIVERY_PUBLICATION_MARKER) or {}
+            _slot_mtime_before = _stat_ns_opt(slot)
+            # 不锁具体步名：B 成功时最早失效步是 delivery（槽位实物出现），B 若被拒
+            # 则是 completion_report（status=failed）。安全闸看的是"是否越出
+            # completion_report／delivery 白名单"，不是"恰好等于哪一个"——后者在
+            # 定向变异下会变成用例自身中止（2026-12-08 首轮 M1 即此形态）。
+            c3 = run_round(main, None, "C_重复执行", strict=False)
+            _snap_c_bytes = main["state_path"].read_bytes()
+            (ev / "C_state.json").write_bytes(_snap_c_bytes)
+            rep_c = _read_json_opt(report_path)
+            if rep_c is not None:
+                (ev / "C_report.json").write_text(
+                    _json.dumps(rep_c, ensure_ascii=False, indent=2), encoding="utf-8")
+            tc.assert_equal(c3["rc"], 0, "C1 重复执行同一入口判成功（真实退出码）")
+            tc.assert_equal(len(_registry_entries(main["video_name"], main["name"])), 1,
+                            "C2 重复执行不新增交付登记（同项目同名条目去重生效）")
+            tc.assert_true(slot.exists() and not cand.exists()
+                           and _sha_opt(slot) == main["artifact"]["sha256"],
+                           "C3 实物未被重复搬移、未换件")
+            tc.assert_true(_slot_mtime_before is not None and slot.exists()
+                           and _stat_ns_opt(slot) == _slot_mtime_before,
+                           "C4 重复执行未改实物 mtime")
+            _pub_after = _read_json_opt(main["temp_dir"]
+                                        / _sea.DELIVERY_PUBLICATION_MARKER) or {}
+            tc.assert_true(bool(_pub_before) and bool(_pub_after)
+                           and _pub_after.get("published_at") == _pub_before.get("published_at"),
+                           "C5 未发生第二次发布（发布时刻未变）")
+            _st_c = c3["runner"].state.data
+            tc.assert_true("slot_quarantine" not in _st_c,
+                           "C6 当前对象未回到隔离态")
+            tc.assert_true(not any(k in c["cmd"] for c in c3["calls"]
+                                   for k in ("enhance_video_audio.py", "tts", "render")),
+                           f"C7 重复轮仍无 TTS／渲染／后处理重做：{[c['cmd'][:60] for c in c3['calls']]}")
+            _ents_c = _registry_entries(main["video_name"], main["name"])
+            tc.assert_true(bool(_ents_c) and bool(_ents_b)
+                           and _ents_c[0].get("delivered_at") == _ents_b[0].get("delivered_at"),
+                           "C8 重复执行不新增交付身份：台账条目 delivered_at 未被改写")
+
+            # ── 缓存出口归因（真实 B/C 状态差量；只取证，不改生产代码）──
+            # 2026-12-08 续验：上轮把"skill_version.at 参与摘要"外推成"结构不可达"，
+            # 但秒级时间戳是否每次必变、C 轮究竟哪些字段变了并未完整隔离。这里以
+            # 成功轮与重复轮的**实际状态差量**为准，逐字段用真实指纹函数复算。
+            _sb_state = _json.loads(_snap_b_bytes)
+            _sc_state = _json.loads(_snap_c_bytes)
+            _diff_all = _state_diff(_sb_state, _sc_state)
+            # 2026-12-18 A1 第4批：skill_version 的易变字段（at 秒级时间 / upstream_age_hours
+            # 随钟漂）已按「每次运行必然写入」排除；其稳定字段仍在摘要内（K2b 锁定）。
+            _DIGEST_EXCLUDED = (("last_run",), ("steps", "completion_report"),
+                                ("skill_version", "at"),
+                                ("skill_version", "upstream_age_hours"))
+
+            def _digest_excluded(path):
+                return any(tuple(path[:len(p)]) == p for p in _DIGEST_EXCLUDED)
+
+            _diff_eff = [d for d in _diff_all if not _digest_excluded(d[0])]
+            _rb_obj = b["runner"]
+
+            def _fp_of(state_dict):
+                _orig = _rb_obj.state.data
+                try:
+                    _rb_obj.state.data = state_dict
+                    return _rb_obj._fingerprint("completion_report")
+                finally:
+                    _rb_obj.state.data = _orig
+
+            def _assign(state_dict, path, val):
+                cur = state_dict
+                for k in path[:-1]:
+                    cur = cur[k]
+                if val is _MISSING:
+                    cur.pop(path[-1], None)
+                else:
+                    cur[path[-1]] = val
+
+            _fp_b_now = _fp_of(_sb_state)
+            _fp_c_now = _fp_of(_sc_state)
+            _rec_fp_b = (((_sb_state.get("steps") or {}).get("completion_report") or {})
+                         .get("input_fingerprint"))
+            _rec_fp_c = (((_sc_state.get("steps") or {}).get("completion_report") or {})
+                         .get("input_fingerprint"))
+            tc.assert_true(bool(_rec_fp_b) and _fp_b_now == _rec_fp_b,
+                           "Kc1 成功轮：用真实指纹函数复算其记录值，逐字相同")
+            tc.assert_true(bool(_rec_fp_b) and _fp_c_now == _rec_fp_b,
+                           "Kc2 重复轮首次实测命中：当前真实指纹 == 成功轮记录（缓存命中）")
+            tc.assert_true(bool(_rec_fp_c) and _fp_c_now == _rec_fp_c,
+                           "Kc3 重复轮记录值＝其当前指纹（记录面本身自洽）")
+            _iso = []
+            for _path, _av, _bv in _diff_eff:
+                _trial = _copy.deepcopy(_sb_state)
+                _assign(_trial, _path, _bv)
+                _fp_x = _fp_of(_trial)
+                _iso.append({"path": ".".join(str(x) for x in _path),
+                             "fp": _fp_x, "flips": _fp_x != _fp_b_now})
+            tc.assert_true(all(_digest_excluded(d[0]) for d in _diff_all),
+                           "Kc4 成功轮→重复轮全部实测差量均落在摘要排除字段内：" + ", ".join(
+                               ".".join(str(x) for x in d[0]) for d in _diff_all))
+            tc.assert_equal(_fp_of(_sb_state), _fp_b_now,
+                            "Kc5 还原核对：B 状态未被改写，复算仍等于 Kc1 值")
+            _trial_all = _copy.deepcopy(_sb_state)
+            for _path, _av, _bv in _diff_eff:
+                _assign(_trial_all, _path, _bv)
+            tc.assert_equal(_fp_of(_trial_all), _fp_c_now,
+                            "Kc6 被排除字段（last_run／steps.completion_report）不参与摘要")
+            _observed_hit = (_fp_c_now == _rec_fp_b and len(c3["calls"]) == 0)
+            tc.assert_true(len(c3["calls"]) == 0,
+                           f"Kc7 重复轮报告命令不再执行（缓存命中，0 次子进程）：{[c['cmd'][:60] for c in c3['calls']]}")
+            tc.assert_true(_observed_hit,
+                           "Kc8 命中读数自洽：当前指纹＝成功轮记录 且 报告命令未执行")
+            _eff_names = [".".join(str(x) for x in d[0]) for d in _diff_eff]
+            _hit_cond = ("已实测命中：摘要口径内无变化字段，成功轮记录指纹在重复轮仍成立"
+                         if _observed_hit
+                         else ("实测变化字段同时保持不变才可能命中：" + ", ".join(_eff_names)))
+            evidence["cache_attribution"] = {
+                "state_b": "B_state.json", "state_c": "C_state.json",
+                "changed_all": [".".join(str(x) for x in d[0]) for d in _diff_all],
+                "changed_in_digest": _eff_names,
+                "excluded_from_digest": [".".join(p) for p in _DIGEST_EXCLUDED],
+                "recorded_fingerprint_b": _rec_fp_b,
+                "recorded_fingerprint_c": _rec_fp_c,
+                "fingerprint_b": _fp_b_now, "fingerprint_c": _fp_c_now,
+                "isolation": _iso, "hit_condition": _hit_cond,
+                "observed_hit": _observed_hit,
+            }
+            evidence["rounds"]["C"] = {
+                "rc": c3["rc"], "dirty": c3["dirty"], "reason": c3["reason"],
+                "calls": c3["calls"], "status": (rep_c or {}).get("status"),
+                "report_reran": len(c3["calls"]) == 1,
+                "registry_entries": _registry_entries(main["video_name"], main["name"]),
+                "published_at_before": _pub_before.get("published_at"),
+                "published_at_after": _pub_after.get("published_at"),
+            }
+
+            # ── D 反例：隔离副本上换掉候选字节，真审计链须拒绝且可定位 ──
+            neg = build_project("A1反例夹具", tamper=True)
+            neg_cand = _P(neg["artifact"]["path"])
+            neg_slot = _pr.OUTPUT_DIR / neg["video_name"]
+            neg_report = _pr.TEMP_BASE / "A1反例夹具_audio" / "completion_report.json"
+            neg["notes"].write_text("## 基本信息\n\nA1 反例夹具。\n", encoding="utf-8")
+            d = run_round(neg, "completion_report", "D_反例")
+            rep_d = _read_json_opt(neg_report)
+            if rep_d is not None:
+                (ev / "D_report.json").write_text(
+                    _json.dumps(rep_d, ensure_ascii=False, indent=2), encoding="utf-8")
+            _audit_d = (rep_d or {}).get("audit") or {}
+            tc.assert_equal(d["rc"], 1, "D1 反例轮生产入口判失败（真实退出码）")
+            tc.assert_true(any("Final media QA artifact mismatch" in str(i)
+                               for i in (rep_d or {}).get("issues", [])),
+                           f"D2 真报告点名身份失配：{(rep_d or {}).get('issues')}")
+            tc.assert_true(_audit_d.get("passed") is False
+                           and ((_audit_d.get("dimensions") or {})
+                                .get("gate_integrity") or {}).get("passed") is False,
+                           "D3 六维审计的门禁完整性维判红")
+            tc.assert_true(not neg_slot.exists() and neg_cand.exists(),
+                           "D4 被拒的一轮不产生交付槽位件")
+            tc.assert_equal(_registry_entries(neg["video_name"], neg["name"]), [],
+                            "D5 被拒的一轮不留台账条目")
+            evidence["rounds"]["D"] = {
+                "rc": d["rc"], "dirty": d["dirty"], "reason": d["reason"],
+                "calls": d["calls"], "status": (rep_d or {}).get("status"),
+                "issues": (rep_d or {}).get("issues"), "slot_exists": neg_slot.exists(),
+            }
+
+            def _step_error(res):
+                return str((res["runner"].state.data.get("steps", {})
+                            .get("completion_report", {}) or {}).get("error") or "")
+
+            def _pub_marker(proj):
+                p = proj["temp_dir"] / _sea.DELIVERY_PUBLICATION_MARKER
+                return _read_json(p) if p.exists() else None
+
+            # ── E 发布前拒绝：候选带终检红项留痕 ⇒ 报告成立但发布点自拒 ──
+            e_proj = build_project("A1发布前拒绝夹具", red_mark="black screen")
+            e_proj["notes"].write_text("## 基本信息\n\nA1 发布前拒绝夹具。\n", encoding="utf-8")
+            e = run_round(e_proj, "completion_report", "E_发布前拒绝")
+            _e_rep = _read_json_opt(e_proj["temp_dir"] / "completion_report.json")
+            _e_cand = _P(e_proj["artifact"]["path"])
+            tc.assert_equal(e["rc"], 1, "E1 发布前拒绝轮生产入口判失败（真实退出码）")
+            tc.assert_true(((_e_rep or {}).get("audit") or {}).get("passed") is True,
+                           "E2 资格确已成立（六维全过）——被拒的是发布点不是报告")
+            tc.assert_true("候选件带终检红项留痕" in _step_error(e),
+                           f"E3 拒绝理由点名媒体红项留痕：{_step_error(e)[:80]}")
+            tc.assert_true(not e_proj["slot"].exists() and _e_cand.exists()
+                           and _sha(_e_cand) == e_proj["artifact"]["sha256"],
+                           "E4 槽位空、候选件原样保留")
+            tc.assert_equal(_registry_entries(e_proj["video_name"], e_proj["name"]), [],
+                            "E5 无交付登记")
+            tc.assert_true(_pub_marker(e_proj) is None, "E6 无发布留痕")
+            evidence["rounds"]["E"] = {
+                "rc": e["rc"], "dirty": e["dirty"], "reason": e["reason"],
+                "audit_passed": ((_e_rep or {}).get("audit") or {}).get("passed"),
+                "step_error": _step_error(e), "slot_exists": e_proj["slot"].exists(),
+            }
+
+            # ── F 改挂拒绝：报告原子写的临时名被外部占成目录 ⇒ 改挂落盘真实 OSError ──
+            f_proj = build_project("A1改挂拒绝夹具")
+            f_proj["notes"].write_text("## 基本信息\n\nA1 改挂拒绝夹具。\n", encoding="utf-8")
+            (f_proj["temp_dir"] / "completion_report.json.tmp").mkdir(
+                parents=True, exist_ok=True)
+            f = run_round(f_proj, "completion_report", "F_改挂拒绝")
+            _f_out = (ev / "F_改挂拒绝.stdout.txt").read_text(encoding="utf-8")
+            _f_cand = _P(f_proj["artifact"]["path"])
+            _f_pub = _pub_marker(f_proj) or {}
+            tc.assert_equal(f["rc"], 1, "F1 改挂被拒轮生产入口判失败（真实退出码）")
+            tc.assert_true("撤销" in _f_out and "改写未能落盘" in _step_error(f),
+                           f"F2 归因点名改挂落盘失败且已撤销：{_step_error(f)[:80]}")
+            tc.assert_true(not f_proj["slot"].exists() and _f_cand.exists()
+                           and _sha(_f_cand) == f_proj["artifact"]["sha256"],
+                           "F3 撤销生效：槽位不留无背书件、候选件字节未变")
+            tc.assert_true(_f_pub.get("retracted_at") and _f_pub.get("retracted_to"),
+                           "F4 发布登记带撤销留痕")
+            tc.assert_true("delivery_published" not in f["runner"].state.data,
+                           "F5 状态不得继续声称已发布")
+            tc.assert_equal(_registry_entries(f_proj["video_name"], f_proj["name"]), [],
+                            "F6 被拒的一轮不留台账条目")
+            evidence["rounds"]["F"] = {
+                "rc": f["rc"], "dirty": f["dirty"], "reason": f["reason"],
+                "step_error": _step_error(f), "publication": _f_pub,
+                "slot_exists": f_proj["slot"].exists(),
+            }
+
+            # ── G 登记写失败：台账原子写的临时名被外部占成目录 ⇒ 真实 OSError ──
+            g_proj = build_project("A1登记写失败夹具")
+            g_proj["notes"].write_text("## 基本信息\n\nA1 登记写失败夹具。\n", encoding="utf-8")
+            (_pr.DELIVERY_REGISTRY.parent / "交付登记.json.tmp").mkdir(
+                parents=True, exist_ok=True)
+            g = run_round(g_proj, "completion_report", "G_登记写失败")
+            _g_cand = _P(g_proj["artifact"]["path"])
+            _g_pub = _pub_marker(g_proj) or {}
+            tc.assert_equal(g["rc"], 1, "G1 登记写失败轮生产入口判失败（真实退出码）")
+            tc.assert_true("交付登记写入失败" in _step_error(g),
+                           f"G2 归因点名登记写失败：{_step_error(g)[:80]}")
+            tc.assert_true(not g_proj["slot"].exists() and _g_cand.exists()
+                           and _sha(_g_cand) == g_proj["artifact"]["sha256"],
+                           "G3 登记写失败即撤销发布：槽位不留无背书件")
+            tc.assert_true("delivery_published" not in g["runner"].state.data,
+                           "G4 撤销同轮清除发布留痕")
+            tc.assert_equal(_registry_entries(g_proj["video_name"], g_proj["name"]), [],
+                            "G5 失败的收尾不留台账条目")
+            tc.assert_true(_g_pub.get("retracted_at"), "G6 发布登记带撤销留痕")
+            evidence["rounds"]["G"] = {
+                "rc": g["rc"], "dirty": g["dirty"], "reason": g["reason"],
+                "step_error": _step_error(g), "publication": _g_pub,
+                "slot_exists": g_proj["slot"].exists(),
+            }
+            # 外部条件只作用于本段：撤掉占位的临时名目录，后续段的台账写入才不受影响。
+            _g_tmp = _pr.DELIVERY_REGISTRY.parent / "交付登记.json.tmp"
+            if _g_tmp.is_dir():
+                _g_tmp.rmdir()
+
+            # ── H 状态投影回退：旧 state 字节回到盘上后的恢复轮 ──
+            # 2026-12-08 续验收窄：本段只证明"磁盘上的状态投影落后于实物时的恢复"，
+            # **不是**写盘失败证据——首轮成功、随后把旧字节抄回去，落盘从未报错。
+            # 真实状态写失败由下一段 Hw 承担。
+            h_proj = build_project("A1状态投影回退夹具")
+            h_proj["notes"].write_text("## 基本信息\n\nA1 状态投影回退夹具。\n",
+                                       encoding="utf-8")
+            _h_state_before = h_proj["state_path"].read_bytes()
+            h1 = run_round(h_proj, "completion_report", "H1_状态投影成功轮")
+            tc.assert_equal(h1["rc"], 0, "H1 首轮成功（发布与登记已成立）")
+            _h_ents1 = _registry_entries(h_proj["video_name"], h_proj["name"])
+            _h_sha1 = _sha_opt(h_proj["slot"])
+            _h_mtime1 = _stat_ns_opt(h_proj["slot"])
+            _h_pub1 = (_pub_marker(h_proj) or {}).get("published_at")
+            # 外部条件：把收尾那一笔从磁盘上抹掉（旧状态投影，非写盘失败）
+            h_proj["state_path"].write_bytes(_h_state_before)
+            h2 = run_round(h_proj, "delivery", "H2_状态投影恢复", strict=False)
+            _h_ents2 = _registry_entries(h_proj["video_name"], h_proj["name"])
+            tc.assert_equal(h2["rc"], 0, "H2 恢复轮无需人工搬片即判已交付")
+            tc.assert_equal(len(_h_ents2), 1, "H3 恢复轮不新增重复台账条目")
+            tc.assert_true(bool(_h_ents2) and bool(_h_ents1)
+                           and _h_ents2[0].get("delivered_at") == _h_ents1[0].get("delivered_at"),
+                           "H4 同一实物只有一条交付身份（delivered_at 未被改写）")
+            tc.assert_true(_h_sha1 is not None and _sha_opt(h_proj["slot"]) == _h_sha1
+                           and _stat_ns_opt(h_proj["slot"]) == _h_mtime1,
+                           "H5 恢复轮据槽位量：不二次搬移、不改字节与 mtime")
+            tc.assert_true(bool(_h_pub1)
+                           and (_pub_marker(h_proj) or {}).get("published_at") == _h_pub1,
+                           "H6 恢复轮未发生第二次发布")
+            tc.assert_true("slot_quarantine" not in h2["runner"].state.data,
+                           "H7 恢复轮无矛盾隔离留痕")
+            evidence["rounds"]["H_state_projection"] = {
+                "kind": "stale_state_projection_restore（非写盘失败）",
+                "rc_first": h1["rc"], "rc_recovery": h2["rc"],
+                "dirty_recovery": h2["dirty"], "reason_recovery": h2["reason"],
+                "registry_entries": _h_ents2, "published_at": _h_pub1,
+            }
+
+            # ── Hw 真实状态写失败：收尾那一笔落盘 OSError，移除故障后恢复 ──
+            # 外部条件＝把 state 原子写的临时名（`pipeline_state.json.tmp`）占成目录。
+            # 同步点＝生产 `_run` 为报告子进程落盘的日志文件（真实副作用）：此刻
+            # `mark_started` 已完成，其后到收尾 `mark_completed` 之间没有第二处状态写，
+            # 故失败正好落在"发布与登记已成立、收尾状态未落盘"的真实阶段。
+            def _arm_state_write_fault(proj, timeout=180):
+                tmp = _P(str(proj["state_path"]) + ".tmp")
+                seen = _log_snapshot()
+                state = {"hit": False, "log": None}
+                stop = _th.Event()
+
+                def _watch():
+                    deadline = _time.time() + timeout
+                    while not stop.is_set() and _time.time() < deadline:
+                        try:
+                            cur = _log_snapshot()
+                        except OSError:
+                            cur = set()
+                        for f in sorted(cur - seen):
+                            try:
+                                head = f.read_text(encoding="utf-8",
+                                                  errors="replace").splitlines()
+                            except OSError:
+                                continue
+                            if head and "generate_completion_report.py" in head[0]:
+                                try:
+                                    tmp.mkdir()
+                                    state["hit"] = True
+                                    state["log"] = f.name
+                                except FileExistsError:
+                                    pass
+                                return
+                        _time.sleep(0.02)
+
+                thd = _th.Thread(target=_watch, name="a1-state-write-fault", daemon=True)
+                thd.start()
+                return thd, stop, state, tmp
+
+            hw_proj = build_project("A1状态写失败夹具")
+            hw_proj["notes"].write_text("## 基本信息\n\nA1 状态写失败夹具。\n",
+                                        encoding="utf-8")
+            hw_cand = _P(hw_proj["artifact"]["path"])
+            _hw_cand_mtime = _stat_ns_opt(hw_cand)
+            _hw_report_path = hw_proj["temp_dir"] / "completion_report.json"
+            _fault_th, _fault_stop, _fault_state, _fault_tmp = _arm_state_write_fault(hw_proj)
+            hw1 = run_round(hw_proj, "completion_report", "Hw1_状态写失败",
+                            capture_exc=True)
+            _fault_stop.set()
+            _fault_th.join(timeout=5)
+            _hw_report = _read_json_opt(_hw_report_path)
+            _hw_pub = _pub_marker(hw_proj) or {}
+            _hw_ents1 = _registry_entries(hw_proj["video_name"], hw_proj["name"])
+            _hw_sha1 = _sha_opt(hw_proj["slot"])
+            _hw_mtime1 = _stat_ns_opt(hw_proj["slot"])
+            _hw_disk = _read_json_opt(hw_proj["state_path"]) or {}
+            _hw_rep_rcs = [c.get("exit_code") for c in hw1["calls"]
+                           if "generate_completion_report.py" in c["cmd"]]
+            tc.assert_true(isinstance(hw1["exc"], OSError),
+                           "Hw1 状态落盘失败以真实 OSError 表达（实得："
+                           + (type(hw1["exc"]).__name__ + ": " + str(hw1["exc"])[:120]
+                              if hw1["exc"] is not None else f"无异常 rc={hw1['rc']!r}") + "）")
+            tc.assert_true(_fault_state["hit"] and _fault_tmp.is_dir(),
+                           "Hw2 外部故障落在 state 原子写临时名上（占位目录仍在位）")
+            tc.assert_true(_hw_rep_rcs == [0],
+                           f"Hw3 失败轮报告子进程真实退出码为 0（实得 {_hw_rep_rcs}）")
+            tc.assert_true((_hw_report or {}).get("status") == "VALIDATED",
+                           f"Hw4 失败轮真报告已写出且结论 VALIDATED："
+                           f"{(_hw_report or {}).get('status')}")
+            tc.assert_true(hw_proj["slot"].exists() and _hw_sha1 == hw_proj["artifact"]["sha256"],
+                           "Hw5 交付槽位确有该件且字节等于封存候选")
+            tc.assert_true(len(_hw_ents1) == 1
+                           and _hw_ents1[0].get("sha256") == hw_proj["artifact"]["sha256"],
+                           "Hw6 台账恰好一条且绑定该 sha")
+            tc.assert_true(((_hw_disk.get("steps") or {}).get("completion_report") or {})
+                           .get("status") == "running"
+                           and "delivery_published" not in _hw_disk,
+                           "Hw7 磁盘状态未声称完成、也未记已发布（收尾未落盘）")
+            tc.assert_true(not hw_cand.exists(), "Hw8 候选位不留第二份副本（已发布）")
+            evidence["rounds"]["Hw"] = {
+                "exc_type": type(hw1["exc"]).__name__ if hw1["exc"] is not None else None,
+                "exc_msg": str(hw1["exc"])[:300] if hw1["exc"] is not None else None,
+                "rc": hw1["rc"], "fault_hit": _fault_state["hit"],
+                "fault_log": _fault_state["log"],
+                "report_rcs": _hw_rep_rcs,
+                "report_status": (_hw_report or {}).get("status"),
+                "registry_entries": _hw_ents1,
+                "slot_sha256": _hw_sha1, "slot_mtime_ns": _hw_mtime1,
+                "candidate_mtime_ns_before": _hw_cand_mtime,
+                "publication": _hw_pub,
+                "disk_state_completion_report":
+                    (((_hw_disk.get("steps") or {}).get("completion_report") or {})
+                     .get("status")),
+                "disk_state_has_delivery_published": "delivery_published" in _hw_disk,
+            }
+            # 移除外部故障后，同一入口恢复
+            if _fault_tmp.is_dir():
+                _fault_tmp.rmdir()
+            hw2 = run_round(hw_proj, "completion_report", "Hw2_状态写失败恢复",
+                            strict=False, capture_exc=True)
+            _hw_ents2 = _registry_entries(hw_proj["video_name"], hw_proj["name"])
+            _hw_disk2 = _read_json_opt(hw_proj["state_path"]) or {}
+            tc.assert_true(hw2["exc"] is None and hw2["rc"] == 0,
+                           "Hw9 移除故障后同一入口恢复成功（真实退出码 0）")
+            tc.assert_true(len(_hw_ents2) == 1 and bool(_hw_ents1)
+                           and _hw_ents2[0].get("delivered_at") == _hw_ents1[0].get("delivered_at"),
+                           "Hw10 恢复轮不重复登记（delivered_at 未被改写）")
+            tc.assert_true(_hw_sha1 is not None and _sha_opt(hw_proj["slot"]) == _hw_sha1
+                           and _stat_ns_opt(hw_proj["slot"]) == _hw_mtime1,
+                           "Hw11 恢复轮不改变实物字节与 mtime")
+            tc.assert_true(bool(_hw_pub.get("published_at"))
+                           and (_pub_marker(hw_proj) or {}).get("published_at")
+                           == _hw_pub.get("published_at"),
+                           "Hw12 恢复轮未发生第二次发布")
+            tc.assert_equal(((_hw_disk2.get("steps") or {}).get("completion_report") or {})
+                            .get("status"), "passed",
+                            "Hw13 恢复轮收尾状态真实落盘为 passed")
+            tc.assert_true("slot_quarantine" not in hw2["runner"].state.data,
+                           "Hw14 恢复轮无矛盾隔离留痕")
+            evidence["rounds"]["Hw"]["recovery"] = {
+                "rc": hw2["rc"], "exc": str(hw2["exc"])[:200] if hw2["exc"] else None,
+                "registry_entries": _hw_ents2,
+                "slot_sha256": _sha_opt(hw_proj["slot"]),
+                "slot_mtime_ns": _stat_ns_opt(hw_proj["slot"]),
+                "published_at": (_pub_marker(hw_proj) or {}).get("published_at"),
+            }
+
+            # ── I 既有保护不退化：槽位上已有一支台账在册的同名成片 ──
+            i_proj = build_project("A1既有保护夹具", pre_deliver=True)
+            i_proj["notes"].write_text("## 基本信息\n\nA1 既有保护夹具。\n", encoding="utf-8")
+            _i_bytes = i_proj["slot"].read_bytes()
+            _i_mtime = i_proj["slot"].stat().st_mtime_ns
+            _i_ent = _registry_entries(i_proj["video_name"], i_proj["name"])[0]
+            _i_cand = _P(i_proj["artifact"]["path"])
+            i = run_round(i_proj, "completion_report", "I_既有保护")
+            tc.assert_equal(i["rc"], 1, "I1 既有保护轮生产入口判失败（真实退出码）")
+            tc.assert_true("已在台账在册" in _step_error(i),
+                           f"I2 发布入口自身拒绝并点名在册：{_step_error(i)[:80]}")
+            tc.assert_true(i_proj["slot"].read_bytes() == _i_bytes
+                           and i_proj["slot"].stat().st_mtime_ns == _i_mtime,
+                           "I3 在册成片字节与 mtime 前后逐位不变")
+            tc.assert_true(_i_cand.exists()
+                           and _sha(_i_cand) == i_proj["artifact"]["sha256"],
+                           "I4 本轮候选件原地保留")
+            _i_ent_after = _registry_entries(i_proj["video_name"], i_proj["name"])
+            tc.assert_true(len(_i_ent_after) == 1
+                           and _i_ent_after[0].get("sha256") == _i_ent.get("sha256")
+                           and _i_ent_after[0].get("delivered_at") == _i_ent.get("delivered_at"),
+                           "I5 台账在册条目未被本轮改写")
+            tc.assert_true(_pub_marker(i_proj) is None, "I6 无发布留痕")
+            evidence["rounds"]["I"] = {
+                "rc": i["rc"], "dirty": i["dirty"], "reason": i["reason"],
+                "step_error": _step_error(i), "slot_mtime_ns": _i_mtime,
+            }
+
+            # ── J 错名归因：同层只有一支建错名字的交付说明 ──
+            j_proj = build_project("A1错名夹具")
+            (_pr.ROOT / "成果文件" / "交付说明_错名示例.md").write_text(
+                f"## 基本信息\n\n本说明对应成片 {j_proj['video_name']}。\n", encoding="utf-8")
+            j = run_round(j_proj, "completion_report", "J_错名归因")
+            _j_rep = _read_json_opt(j_proj["temp_dir"] / "completion_report.json")
+            _j_d6 = (((_j_rep or {}).get("audit") or {}).get("dimensions") or {}).get(
+                "delivery_notes_consistency") or {}
+            _j_ev = str(_j_d6.get("evidence") or "")
+            _j_cand = _P(j_proj["artifact"]["path"])
+            tc.assert_equal(j["rc"], 1, "J1 错名轮生产入口判失败（真实退出码）")
+            tc.assert_true(_j_d6.get("passed") is False, "J2 交付说明一致性维判红")
+            tc.assert_true("未按推导名创建" in _j_ev,
+                           f"J3 归因点名建错名：{_j_ev[:120]}")
+            tc.assert_true(f"应为 {j_proj['notes'].name}" in _j_ev,
+                           "J4 证据给出应为的推导名")
+            tc.assert_true("交付说明未创建" not in _j_ev,
+                           "J5 不得把建错名归因成未创建")
+            tc.assert_true(not j_proj["slot"].exists() and _j_cand.exists(),
+                           "J6 槽位空、候选件原样保留")
+            tc.assert_equal(_registry_entries(j_proj["video_name"], j_proj["name"]), [],
+                            "J7 无交付登记")
+            evidence["rounds"]["J"] = {
+                "rc": j["rc"], "dirty": j["dirty"], "reason": j["reason"],
+                "d6_evidence": _j_ev,
+            }
+
+            # ── K 缓存出口归因实验（只出结论，不改生产代码）──
+            k_proj = build_project("A1缓存出口夹具")
+            k_proj["notes"].write_text("## 基本信息\n\nA1 缓存出口夹具。\n", encoding="utf-8")
+            k = run_round(k_proj, "completion_report", "K_缓存出口")
+            tc.assert_equal(k["rc"], 0, "K0 归因实验基线轮成功")
+            kr = _pr.PipelineRunner(k_proj["cfg"], html_project=k_proj["name"],
+                                    gate_mode="render", acceptance_mode="production")
+            _rec_fp = (kr.state.data["steps"]["completion_report"]
+                       .get("input_fingerprint"))
+            _fp0 = kr._fingerprint("completion_report")
+            tc.assert_true(bool(_rec_fp) and _fp0 == _rec_fp,
+                           "K1 收尾后静态指纹与记录逐字一致（静态意义下缓存出口可达）")
+            _sv = _json.loads(_json.dumps(kr.state.data.get("skill_version") or {}))
+            kr.state.data["skill_version"] = dict(_sv, at="2026-01-01T00:00:00")
+            _fp_sv = kr._fingerprint("completion_report")
+            tc.assert_true(_fp_sv == _fp0,
+                           "K2 第4批：skill_version.at 已排除出状态摘要，改它不再令报告指纹失效")
+            kr.state.data["skill_version"] = dict(_sv, upstream_age_hours=999.0)
+            _fp_sv_age = kr._fingerprint("completion_report")
+            tc.assert_true(_fp_sv_age == _fp0,
+                           "K2a skill_version.upstream_age_hours 随钟漂字段同样排除：改它不令指纹失效")
+            kr.state.data["skill_version"] = dict(_sv, verdict="BEHIND-测试")
+            _fp_sv_stable = kr._fingerprint("completion_report")
+            tc.assert_true(_fp_sv_stable != _fp0,
+                           "K2b skill_version 稳定字段仍参与摘要：改 verdict 即令指纹失效（未整块丢弃）")
+            kr.state.data["skill_version"] = _sv
+            tc.assert_equal(kr._fingerprint("completion_report"), _fp0,
+                            "K3 还原后指纹逐字回到 K1 值（单变量隔离成立）")
+            _dl = _json.loads(_json.dumps(kr.state.data["steps"]["delivery"]))
+            kr.state.data["steps"]["delivery"] = dict(_dl, completed="2026-01-01T00:00:00")
+            _fp_dl = kr._fingerprint("completion_report")
+            tc.assert_true(_fp_dl != _fp0,
+                           "K4 delivery 步记录变化同样令报告指纹失效")
+            kr.state.data["steps"]["delivery"] = _dl
+            tc.assert_equal(kr._fingerprint("completion_report"), _fp0,
+                            "K5 还原后指纹逐字回到 K1 值（单变量隔离成立）")
+            kr.state.data["skill_version"] = dict(_sv, at="2026-01-01T00:00:00")
+            kr.state.save()
+            _fp_pre = kr._fingerprint("completion_report")
+            with _ctl.redirect_stdout(_io.StringIO()):
+                kr._skill_version_stamp()
+            _fp_post = kr._fingerprint("completion_report")
+            tc.assert_true(_fp_pre == _fp0 and _fp_post == _fp_pre,
+                           "K6 run() 起跑真身 _skill_version_stamp() 不再令指纹失效"
+                           "（易变字段已排除；命中实测见 Kc 段）")
+            evidence["cache_exit"] = {
+                "recorded_fingerprint": _rec_fp, "fingerprint_after_round": _fp0,
+                "fingerprint_after_skill_version_at_change": _fp_sv,
+                "fingerprint_after_skill_version_age_change": _fp_sv_age,
+                "fingerprint_after_skill_version_stable_change": _fp_sv_stable,
+                "fingerprint_after_delivery_record_change": _fp_dl,
+                "fingerprint_before_real_stamp": _fp_pre,
+                "fingerprint_after_real_stamp": _fp_post,
+            }
+
+            # ── L 第4批根因锁定：全新生命周期（不预置 delivery）──
+            # 预置 preflight..postprocess passed、候选已封存、槽位空、不预置 delivery：
+            # 修复前 step_delivery() 校验槽位必失败并点名「视频不存在」；修复后量被测候选。
+            l_proj = build_project("A1生命周期夹具", prepopulate_delivery=False)
+            l_r = _pr.PipelineRunner(l_proj["cfg"], html_project=l_proj["name"],
+                                     gate_mode="render", acceptance_mode="production")
+            _l_cand = _P(l_proj["artifact"]["path"])
+            _l_slot = l_proj["slot"]
+            _l_pre = "delivery" in (l_r.state.data.get("steps") or {})
+            _l_fp_before = l_r._fingerprint("delivery")
+            with _ctl.redirect_stdout(_io.StringIO()):
+                _l_ok = l_r.step_delivery()
+            _l_rec = ((l_r.state.data.get("steps") or {}).get("delivery") or {})
+            _l_cand_kept = bool(_l_cand.exists() and not _l_slot.exists())
+            tc.assert_true(_l_pre is False and _l_ok is True
+                           and _l_rec.get("status") == "passed",
+                           f"L1 全新生命周期（不预置 delivery）下 step_delivery() 以被测候选通过："
+                           f"pre={_l_pre} ok={_l_ok} status={_l_rec.get('status')}")
+            tc.assert_true(_l_cand_kept,
+                           "L2 delivery 步只校验被测候选，未提前写入交付槽位")
+            with _ctl.redirect_stdout(_io.StringIO()):
+                _l_pub_ok, _l_pub, _l_pub_msg = l_r._publish_delivery_candidate()
+            _l_fp_after = l_r._fingerprint("delivery")
+            tc.assert_true(_l_pub_ok is True and _l_fp_after == _l_fp_before,
+                           "L3 发布前后 delivery 输入指纹逐字相同（候选/槽位同内容哈希，不再翻转）")
+            # 对抗腿：候选与槽位都不在位（absent）→ step_delivery() 必须 fail-closed
+            l2_proj = build_project("A1缺席夹具", prepopulate_delivery=False)
+            _l2_cand = _P(l2_proj["artifact"]["path"])
+            _l2_cand.unlink()
+            l2_r = _pr.PipelineRunner(l2_proj["cfg"], html_project=l2_proj["name"],
+                                      gate_mode="render", acceptance_mode="production")
+            with _ctl.redirect_stdout(_io.StringIO()):
+                _l2_ok = l2_r.step_delivery()
+            _l2_rec = ((l2_r.state.data.get("steps") or {}).get("delivery") or {})
+            tc.assert_true(_l2_ok is False and _l2_rec.get("status") == "failed"
+                           and "视频不存在" in str(_l2_rec.get("error")),
+                           f"L4 absent 分支仍 fail-closed：{str(_l2_rec.get('error'))[:120]}")
+            evidence["delivery_anchor"] = {
+                "l1_prepopulated_before": _l_pre, "l1_ok": _l_ok,
+                "l1_status": _l_rec.get("status"),
+                "l2_candidate_kept": _l_cand_kept, "l2_slot_empty": _l_cand_kept,
+                "l3_publish_ok": _l_pub_ok,
+                "fp_before_publish": _l_fp_before,
+                "fp_after_publish": _l_fp_after,
+                "fp_equal": _l_fp_after == _l_fp_before,
+                "l4_absent_ok": _l2_ok, "l4_status": _l2_rec.get("status"),
+                "l4_error": _l2_rec.get("error"),
+            }
+        finally:
+            # 成功与失败出口都必须复原六个模块全局（2026-12-08 续验：旧形态在
+            # build_project 早期抛错时不会走到内层 finally，全局会漏改回真实仓）。
+            for _k, _v in saved_globals.items():
+                setattr(_pr, _k, _v)
+            try:
+                (ev / "chain_evidence.json").write_text(
+                    _json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        tc.mark_passed()
+    except Exception as exc:
+        import traceback
+        tc.mark_failed("a1_delivery_recovery_real_report_chain error: " + str(exc)
+                       + "\n" + traceback.format_exc())
+    return tc
+
+
+# ============================================================================
+# A1 M2 发布期身份核验两分支 · 确定性反向证据（2026-12-08 M2 小批）
+# ============================================================================
+#
+# 同步触发（测试侧执行跟踪，两支共用唯一实现）：`sys.settrace` 只观察不改写——
+# 在真实生产函数 `pipeline_runner._publish_delivery_candidate` 的
+# `after = self._artifact_identity(video_path)` 行事件上（此时真实发布 os.replace
+# 已完成、第二次身份测量尚未开始）同步改变隔离副本内的真实文件条件，再让原生产
+# 代码继续执行并按真实读数走分支。不改生产函数字节、不替换函数或返回值、不改
+# 分支条件、不操纵生产局部变量伪造身份、不跳过代码；触发条件三重核验（目标函数
+# 名／目标实例／目标源行逐字）且恰一次；finally 恢复跟踪状态与句柄。
+#
+# 支1（after is None）文件条件＝C1 拒读共享句柄（P1 探针实测：stat 在、真实读取
+# 失败、os.replace 仍放行且字节逐字完好）；支2（not identity_ok）＝同步点实际改
+# 变槽位文件字节，真实测量必须读到差异。「仅把文件移走、使撤销无事可做」不算数。
+
+_M2_SYNC_SRC = "after = self._artifact_identity(video_path)"
+
+
+def _m2_sha_opt(p):
+    import hashlib
+    try:
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _m2_stat_opt(p):
+    try:
+        st = Path(p).stat()
+        return {"size_bytes": st.st_size, "mtime_ns": st.st_mtime_ns}
+    except OSError:
+        return None
+
+
+def _m2_read_json_opt(p):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+
+
+class _M2Stream:
+    """实时落盘的输出流：每次 write 立即 flush 到文件，不在内存攒到结束。
+
+    以 "x" 独占模式打开——输出名启动前固定，已存在即拒绝覆盖。镜像回原流的
+    失败只记录进 mirror_errors，不吞掉。
+    """
+
+    def __init__(self, path, mirror=None):
+        self.path = str(path)
+        self._fh = open(path, "x", encoding="utf-8", errors="replace", newline="")
+        self._mirror = mirror
+        self.mirror_errors = []
+        self.written_chars = 0
+
+    def write(self, s):
+        n = self._fh.write(s)
+        self._fh.flush()
+        self.written_chars += len(s)
+        if self._mirror is not None:
+            try:
+                self._mirror.write(s)
+                self._mirror.flush()
+            except Exception as exc:
+                self.mirror_errors.append(f"{type(exc).__name__}: {exc}")
+        return n
+
+    def flush(self):
+        self._fh.flush()
+
+    def isatty(self):
+        return False
+
+    def writable(self):
+        return True
+
+    @property
+    def encoding(self):
+        return "utf-8"
+
+    @property
+    def closed(self):
+        return self._fh.closed
+
+    def fileno(self):
+        import io as _io
+        raise _io.UnsupportedOperation("_M2Stream 无文件描述符")
+
+    def close(self):
+        if not self._fh.closed:
+            self._fh.close()
+
+
+def _m2_call_guarded(fn, *args):
+    """调用取证回调并吞掉它自己的失败：只把错误**返回**，绝不向外抛。
+
+    存在理由（2026-12-09 补验）：取证回调失败若向外抛，会顶替正在处理的主异常，
+    并让"主异常已留证"变成"留证动作自己炸了"。次级错误必须只记录、不顶替。
+    """
+    import traceback as _tb
+    try:
+        fn(*args)
+        return None
+    except BaseException as exc:
+        return {"error": f"{type(exc).__name__}: {exc}", "traceback": _tb.format_exc()}
+
+
+def _m2_observe_production_entry(entry, out_stream, err_stream, obs=None, exc_sink=None):
+    """观察生产入口调用：正常返回 / 捕获 SystemExit / 其他异常 三分记录。
+
+    退出码只在真实取得时填：正常返回与异常抛出都没有退出码，记 None；
+    SystemExit 的 code 非 int 时 run_rc 也记 None，原始值另存 system_exit_code_raw。
+
+    **主异常不得被转成普通结果**（2026-12-09 补验）：除 SystemExit 外的 BaseException
+    记入 obs、即时交 exc_sink 落盘后**原样抛出**——继续往下走会把"生产入口炸了"读成
+    "这一轮正常跑完"，异常路径的取数与断言会照常执行并掩盖它。SystemExit 是 M2 两支的
+    **预期结局**（生产判失败退出），属被观察的结果，不在此列。
+
+    **取证回调失败不得顶替主异常**（2026-12-09 补验第二批）：exc_sink 经
+    `_m2_call_guarded` 调用——它自己的失败只写进 obs 的 `exc_sink_error` /
+    `exc_sink_error_traceback`（调用方再转存进 result.secondary_errors），随后仍以
+    **裸 raise** 抛出主异常，原始异常对象与原始 traceback 一并保留。
+    """
+    import contextlib as _ctl
+    import traceback as _tb
+    if obs is None:
+        obs = {"returned_normally": False, "system_exit": False,
+               "system_exit_code_raw": None, "run_rc": None,
+               "return_value_repr": None, "exception_type": None,
+               "exception_message": None, "exception_traceback": None}
+    try:
+        with _ctl.redirect_stdout(out_stream), _ctl.redirect_stderr(err_stream):
+            _ret = entry()
+        obs["returned_normally"] = True
+        obs["return_value_repr"] = repr(_ret)[:200]
+    except SystemExit as exc:
+        obs["system_exit"] = True
+        obs["system_exit_code_raw"] = repr(exc.code)
+        obs["run_rc"] = exc.code if isinstance(exc.code, int) else None
+    except BaseException as exc:
+        obs["exception_type"] = type(exc).__name__
+        obs["exception_message"] = str(exc)
+        obs["exception_traceback"] = _tb.format_exc()
+        obs["exception_identity_id"] = id(exc)
+        if exc_sink is not None:
+            _sink_err = _m2_call_guarded(exc_sink, obs)
+            if _sink_err is not None:
+                obs["exc_sink_error"] = _sink_err["error"]
+                obs["exc_sink_error_traceback"] = _sink_err["traceback"]
+        raise
+    return obs
+
+
+def _m2_run_cleanup(result, step, fn):
+    """执行一项资源恢复；失败必须记录，不得吞掉。"""
+    import traceback as _tb
+    rec = {"step": step, "ok": True, "error": None, "traceback": None}
+    try:
+        fn()
+    except BaseException as exc:
+        rec["ok"] = False
+        rec["error"] = f"{type(exc).__name__}: {exc}"
+        rec["traceback"] = _tb.format_exc()
+    result.setdefault("cleanup", []).append(rec)
+    return rec["ok"]
+
+
+def _m2_close_win_handle(handle):
+    """关闭 CreateFileW 句柄并核验。
+
+    64 位下不声明 argtypes 会把句柄值按 C int 截断——句柄关不掉且不报错，故显式声明。
+
+    核验**不用二次 CloseHandle**（2026-12-09 补验）：句柄值被回收复用时，二次关闭可能
+    关掉**别人的**句柄——那是把"核验"变成"破坏"。改用 GetHandleInformation 判该句柄
+    已无效（返回 0 且 GetLastError=ERROR_INVALID_HANDLE=6）；关闭后是否真的不再阻断
+    取数，另由 `_m2_verify_read_unblocked` 对真实路径做读回核验。
+    """
+    import ctypes
+    k32 = handle["k32"]
+    h = handle["h"]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.GetLastError.argtypes = []
+    k32.GetLastError.restype = ctypes.c_uint32
+    k32.GetHandleInformation.argtypes = [ctypes.c_void_p,
+                                         ctypes.POINTER(ctypes.c_uint32)]
+    k32.GetHandleInformation.restype = ctypes.c_int
+    first = int(k32.CloseHandle(h))
+    flags = ctypes.c_uint32(0)
+    info = int(k32.GetHandleInformation(h, ctypes.byref(flags)))
+    err = int(k32.GetLastError())
+    return {"handle_repr": repr(h), "close_return": first,
+            "handle_info_return": info, "handle_info_last_error": err,
+            "handle_info_flags": int(flags.value),
+            "closed_verified": bool(first) and info == 0 and err == 6,
+            "verification_method": "GetHandleInformation（不用二次 CloseHandle）"}
+
+
+def _m2_verify_read_unblocked(paths):
+    """对真实路径做读回：确认拒读条件已解除、不再阻断取数。"""
+    import hashlib as _hl
+    out = []
+    for p in paths:
+        rec = {"path": str(p), "exists": None, "read_ok": None,
+               "sha256": None, "error": None}
+        try:
+            rec["exists"] = Path(p).exists()
+        except OSError as exc:
+            rec["error"] = f"exists:{type(exc).__name__}: {exc}"
+        if rec["exists"]:
+            try:
+                rec["sha256"] = _hl.sha256(Path(p).read_bytes()).hexdigest()
+                rec["read_ok"] = True
+            except OSError as exc:
+                rec["read_ok"] = False
+                rec["error"] = f"read:{type(exc).__name__}: {exc}"
+        out.append(rec)
+    return out
+
+
+_M2_K32_FUNCS = ("CreateFileW", "CloseHandle", "GetLastError", "GetHandleInformation")
+
+
+def _m2_capture_k32_sigs():
+    """捕获共享 kernel32 函数签名基线（本轮会改它们，必须能复原）。"""
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    cap = {}
+    for name in _M2_K32_FUNCS:
+        f = getattr(k32, name)
+        cap[name] = {"argtypes": f.argtypes, "restype": f.restype}
+    return cap
+
+
+def _m2_restore_k32_sigs(captured):
+    """复原共享 ctypes 签名并逐项核验实际后置值。"""
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    post = {}
+    for name, want in (captured or {}).items():
+        f = getattr(k32, name)
+        err = None
+        try:
+            f.argtypes = want["argtypes"]
+            f.restype = want["restype"]
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+        post[name] = {"argtypes_restored": f.argtypes == want["argtypes"],
+                      "restype_restored": f.restype == want["restype"],
+                      "error": err}
+    return post
+
+
+class _M2ProbeInjectedAbort(BaseException):
+    """探针专用：测试侧注入的主异常（2026-12-09 补验）。
+
+    派生自 BaseException 而非 Exception——生产与测试侧的 `except Exception` 都不会吞掉它，
+    主异常路径才真的被走到。
+    """
+
+
+def _m2_write_evidence(path, result):
+    """证据写入失败必须显式失败：抛出并保留部分证据与失败现场，不删除。
+
+    **序列化／落盘／失败侧记三步分别兜错**（2026-12-09 补验第二批）：旧形制把
+    `json.dumps` 放在 try 之外——序列化一旦失败就既无侧记也无抛出，已取得的读数
+    无处可去。三步各自失败都只降级到下一步，最后仍显式抛错。
+    """
+    import traceback as _tb
+    ser_exc = None
+    ser_tb = ""
+    payload = None
+    try:
+        payload = json.dumps(result, ensure_ascii=False, indent=2, default=str)
+    except BaseException as exc:
+        ser_exc = exc
+        ser_tb = _tb.format_exc()
+    write_exc = None
+    write_tb = ""
+    if payload is not None:
+        try:
+            Path(path).write_text(payload, encoding="utf-8")
+            return str(path)
+        except BaseException as exc:
+            write_exc = exc
+            write_tb = _tb.format_exc()
+
+    def _txt(e):
+        return "（无）" if e is None else f"{type(e).__name__}: {e}"
+
+    side = Path(str(path) + ".write_error.txt")
+    try:
+        if payload is not None:
+            _tail = payload
+        else:
+            _tail = json.dumps({"_serialization_failed": True,
+                                "serialization_error": _txt(ser_exc),
+                                "result_repr_head": repr(result)[:100000]},
+                               ensure_ascii=False, default=str)
+        side.write_text(
+            "M2 证据写入失败\n"
+            f"序列化错误：{_txt(ser_exc)}\n"
+            f"落盘错误：{_txt(write_exc)}\n"
+            f"序列化 traceback：\n{ser_tb or '（无）'}\n"
+            f"落盘 traceback：\n{write_tb or '（无）'}\n"
+            "--- PARTIAL_JSON ---\n" + _tail + "\n", encoding="utf-8")
+        note = f"失败现场已留 {side}"
+    except BaseException as exc2:
+        note = f"失败现场侧记亦写失败：{type(exc2).__name__}: {exc2}"
+    _msg = (f"M2 证据写入失败（序列化：{_txt(ser_exc)}；落盘：{_txt(write_exc)}）；"
+            f"{note}；部分证据与失败现场保留，未删除")
+    _cause = write_exc if write_exc is not None else ser_exc
+    if _cause is not None:
+        raise RuntimeError(_msg) from _cause
+    raise RuntimeError(_msg)
+
+
+def _m2_final_exit(path, result, main_exc, evidence_error, dual_error):
+    """失败证据的最终可达出口：与已关闭的流无关、与证据序列化成败无关，只依赖一个独立文件。
+
+    存在理由（2026-12-09 补验第二批）：旧形制在两条流**已关闭之后**还往 `err_stream`
+    写侧记，写失败即 `except BaseException: pass` 静默丢弃——主异常与次级错误并存时，
+    失败证据可能一处不剩。本函数把已取得的一切落到一个独立文件；连它也写失败时把
+    错误原样返回给调用方，由调用方并进抛出信息，**绝不静默**。
+    """
+    import traceback as _tb
+    rec = {"path": str(path), "written": False, "error": None}
+    try:
+        lines = ["M2 最终可达出口", ""]
+        lines.append("=== 主异常（优先抛出，身份保留） ===")
+        if main_exc is not None:
+            lines.append(f"{type(main_exc).__name__}: {main_exc}")
+            lines.append("".join(_tb.format_exception(type(main_exc), main_exc,
+                                                      main_exc.__traceback__)))
+        else:
+            lines.append("（无）")
+        lines.append("=== 证据写入错误 ===")
+        lines.append("（无）" if evidence_error is None
+                     else f"{type(evidence_error).__name__}: {evidence_error}")
+        lines.append("=== 双重失败侧记错误 ===")
+        lines.append(dual_error or "（无）")
+        lines.append("=== 已取得的次级错误 ===")
+        try:
+            lines.append(json.dumps(result.get("secondary_errors") or [],
+                                    ensure_ascii=False, indent=2, default=str))
+        except BaseException as exc:
+            lines.append(f"（次级错误序列化失败：{type(exc).__name__}: {exc}）")
+        lines.append("=== 已取得的 result 全文 ===")
+        try:
+            lines.append(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        except BaseException as exc:
+            lines.append(f"（result 序列化失败：{type(exc).__name__}: {exc}；"
+                         f"repr 头部：{repr(result)[:100000]}）")
+        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        rec["written"] = True
+    except BaseException as exc:
+        rec["error"] = f"{type(exc).__name__}: {exc}"
+    return rec
+
+
+def _m2_arm_publish_sync(runner, action):
+    """武装同步触发（见节首注释）。返回 (state, disarm)。
+
+    action(slot_path, candidate_path, state) 在同步点被调用一次；触发动作自身
+    失败不静默——记入 state['action_error']，由具名断言裁定。
+    """
+    import linecache
+    state = {"fired": 0, "witness": None, "action_error": None,
+             "handle": None, "readings": {},
+             "prev_trace": sys.gettrace()}
+
+    def _local(frame, event, arg):
+        if event == "line" and state["fired"] == 0:
+            src_line = linecache.getline(frame.f_code.co_filename,
+                                         frame.f_lineno).strip()
+            if src_line == _M2_SYNC_SRC:
+                _slf = frame.f_locals.get("self")
+                _w = {"co_name": frame.f_code.co_name,
+                      "co_filename": frame.f_code.co_filename,
+                      "lineno": frame.f_lineno,
+                      "source_line": src_line,
+                      "self_is_target": _slf is runner,
+                      "self_temp_dir": str(getattr(_slf, "temp_dir", None)),
+                      "video_path_at_sync": str(frame.f_locals.get("video_path")),
+                      "candidate_at_sync": str(frame.f_locals.get("candidate"))}
+                state["witness"] = _w
+                if (_w["co_name"] == "_publish_delivery_candidate"
+                        and _w["self_is_target"]):
+                    state["fired"] += 1
+                    try:
+                        action(frame.f_locals.get("video_path"),
+                               frame.f_locals.get("candidate"), state)
+                    except Exception as exc:      # 触发动作失败必须留痕
+                        state["action_error"] = f"{type(exc).__name__}: {exc}"
+                    return None                   # 停止跟踪本帧；不跳过任何代码
+        return _local
+
+    def _global(frame, event, arg):
+        if event == "call" and frame.f_code.co_name == "_publish_delivery_candidate":
+            return _local
+        return None
+
+    sys.settrace(_global)
+
+    def _disarm():
+        sys.settrace(state["prev_trace"])
+    return state, _disarm
+
+
+def _m2_action_unmeasurable(slot_path, candidate_path, state):
+    """支1 同步动作：令槽位实物真实不可读，同时保留撤销动作的可观察效果。
+
+    C1（P1 探针 C1_deny_read_share_handle 实测三约束全过）：以
+    CreateFileW(dwDesiredAccess=GENERIC_READ, dwShareMode=FILE_SHARE_DELETE) 压住
+    读共享、放行删除/改名共享——真实场景即"另一进程持有文件"。stat 仍在、
+    open 读即共享冲突（真实 OSError → `_artifact_identity` 返回 None）、
+    os.replace 改名放行（撤销仍把件退回候选位）。句柄在用例 finally 关闭。
+    """
+    import ctypes
+    vp = Path(slot_path)
+    rec = {"slot_sha_at_trigger": _m2_sha_opt(vp),
+           "slot_stat_at_trigger": _m2_stat_opt(vp),
+           "candidate_exists_at_trigger": Path(candidate_path).exists()}
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_DELETE = 0x00000004
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_NORMAL = 0x80
+    k32 = ctypes.windll.kernel32
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                                ctypes.c_void_p]
+    h = k32.CreateFileW(str(vp), GENERIC_READ, FILE_SHARE_DELETE, None,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None)
+    invalid = ctypes.c_void_p(-1).value
+    if not h or h == invalid:
+        raise OSError(f"CreateFileW 拒读句柄获取失败 winerror={ctypes.GetLastError()}")
+    state["handle"] = {"k32": k32, "h": h, "path": str(vp),
+                       "candidate_path": str(candidate_path)}
+    try:
+        with open(vp, "rb") as f:
+            f.read(1)
+        rec["read_probe"] = "read_succeeded"
+    except OSError as exc:
+        rec["read_probe"] = (f"{type(exc).__name__}:winerror="
+                             f"{getattr(exc, 'winerror', None)}: {exc}")
+    rec["stat_still_ok"] = vp.exists()
+    state["readings"]["branch1_trigger"] = rec
+
+
+def _m2_action_identity(slot_path, candidate_path, state):
+    """支2 同步动作：在同步点实际改变槽位文件字节——真实测量必须读到差异。"""
+    vp = Path(slot_path)
+    before_sha = _m2_sha_opt(vp)
+    before_stat = _m2_stat_opt(vp)
+    with open(vp, "r+b") as f:
+        f.seek(0, 2)
+        f.write(b"\nM2-IDENTITY-TAMPER")
+    after_sha = _m2_sha_opt(vp)
+    after_stat = _m2_stat_opt(vp)
+    state["readings"]["branch2_trigger"] = {
+        "slot_sha_before": before_sha, "slot_stat_before": before_stat,
+        "slot_sha_after": after_sha, "slot_stat_after": after_stat,
+        "bytes_changed": before_sha != after_sha,
+        "candidate_exists_at_trigger": Path(candidate_path).exists(),
+    }
+
+
+def _m2_atexit_ncallbacks():
+    """读取当前已登记的退出回调数；解释器不提供该读数时返回 None（记未测，不冒充 0）。"""
+    import atexit as _atexit
+    f = getattr(_atexit, "_ncallbacks", None)
+    if not callable(f):
+        return None
+    try:
+        return int(f())
+    except BaseException:
+        return None
+
+
+def _m2_restore_process_state(baseline, after_import, captured_atexit):
+    """复原本轮**导入链**引入的进程状态变化，只动本轮引入的那部分。
+
+    存在理由（2026-12-09 补验第二批）：`import pipeline_runner / enhance_video_audio`
+    本身就会换掉 `sys.stdout`/`sys.stderr`、往 `sys.path` 插条目、往 `os.environ`
+    注入键、并登记退出回调。旧形制把基线建立在导入**之后**，等于把这批变化当成
+    "本来如此"，同进程内无法证明已复原。
+
+    五条边界（2026-12-10 收敛）：
+      * stdout/stderr：只有当前对象**正是**本轮导入装上的那一代时才还原；还原后另核
+        基线对象仍**可用**（未关闭、可写可 flush），不以"调用没抛错"当作已恢复；
+      * sys.path：按**有序列表**还原——旧形制只比 Counter，顺序错位检不出；
+      * os.environ：新增键删除；**被 `.local` 覆盖的同名键还原为导入前的值**——旧形制
+        只比键集合，同名键被覆盖后原值永久丢失却报"已复原"。基线值只在内存中持有，
+        证据与日志全程不落任何环境变量值；
+      * 退出回调：**本轮导入窗口内新增登记**的回调逐一注销——它们是本轮导入动作引入的
+        进程状态变化，与 sys.path/environ 同原则。导入窗口之外登记的回调不在
+        `captured_atexit` 内，因此不会被触碰，不无差别清空外来回调；
+      * `_setup_env` 用的是 `os.environ.copy()` 局部副本，不是全局写——本函数比的是
+        导入窗口前后的真实 `os.environ`，不把局部副本误当全局修改。
+    返回后置状态读数字典；任何一步失败只记录，不抛出。
+    """
+    import atexit as _atexit
+    post = {"errors": []}
+    _ai = after_import or {}
+
+    for _nm in ("stdout", "stderr"):
+        try:
+            _cur = getattr(sys, _nm)
+            _after = _ai.get(_nm)
+            _base = baseline.get(_nm)
+            if _after is None or _after is _base:
+                post[_nm] = {"changed_by_this_round": False,
+                             "restored": False,
+                             "reason": "本轮导入未改变该项（基线与导入后是同一对象）",
+                             "is_baseline_object": _cur is _base,
+                             "baseline_repr": repr(_base)[:200]}
+            elif _cur is _after:
+                setattr(sys, _nm, _base)
+                _usable, _usable_err = None, None
+                try:
+                    if getattr(_base, "closed", False):
+                        raise RuntimeError("基线流已关闭")
+                    _base.write("")
+                    _base.flush()
+                    _usable = True
+                except BaseException as exc:
+                    _usable = False
+                    _usable_err = f"{type(exc).__name__}: {exc}"
+                post[_nm] = {"changed_by_this_round": True,
+                             "restored": True,
+                             "is_baseline_object": getattr(sys, _nm) is _base,
+                             "baseline_usable": _usable,
+                             "baseline_usable_error": _usable_err,
+                             "baseline_repr": repr(_base)[:200]}
+            else:
+                post[_nm] = {"changed_by_this_round": True,
+                             "restored": False,
+                             "reason": "当前对象已不是本轮导入装上的那一代（外来改写），不覆盖",
+                             "current_repr": repr(_cur)[:200],
+                             "baseline_repr": repr(_base)[:200]}
+        except BaseException as exc:
+            post["errors"].append(f"{_nm}: {type(exc).__name__}: {exc}")
+
+    try:
+        import collections as _col
+        _base_list = list(baseline.get("sys_path_list") or [])
+        _cur_list = list(sys.path)
+        _need = _col.Counter(_cur_list) - _col.Counter(_base_list)
+        _added_snapshot = sorted(_need.elements())
+        # 按索引从大到小删除：删大索引不影响尚未处理的小索引，顺序得以保留。
+        _drop_idx = []
+        for _i in range(len(_cur_list) - 1, -1, -1):
+            if _need.get(_cur_list[_i], 0) > 0:
+                _need[_cur_list[_i]] -= 1
+                _drop_idx.append(_i)
+        for _i in _drop_idx:
+            del sys.path[_i]
+        post["sys_path"] = {
+            "added_by_this_round": _added_snapshot,
+            "removed_indices": sorted(_drop_idx),
+            "matches_baseline_ordered": list(sys.path) == _base_list,
+            "baseline_len": len(_base_list),
+            "post_len": len(sys.path)}
+    except BaseException as exc:
+        post["errors"].append(f"sys_path: {type(exc).__name__}: {exc}")
+
+    try:
+        _base_vals = baseline.get("environ_values") or {}
+        _add = list(_ai.get("environ_keys_added") or [])
+        _ovr = list(_ai.get("environ_keys_overridden") or [])
+        _deleted, _already, _restored = [], [], []
+        for _k in _add:
+            if _k in os.environ:
+                del os.environ[_k]
+                _deleted.append(_k)
+            else:
+                _already.append(_k)
+        for _k in _ovr:
+            if _k in _base_vals:
+                os.environ[_k] = _base_vals[_k]
+                _restored.append(_k)
+        post["environ"] = {
+            "keys_added_by_this_round": _add,
+            "deleted": _deleted,
+            "already_absent": _already,
+            "keys_overridden_by_this_round": _ovr,
+            "overridden_restored": _restored,
+            "keys_match_baseline": (frozenset(os.environ.keys())
+                                    == baseline.get("environ_keys")),
+            "values_match_baseline": all(
+                os.environ.get(_k) == _v for _k, _v in _base_vals.items()),
+            "note": "证据与日志全程不落任何环境变量值；值比对只在内存中进行"}
+    except BaseException as exc:
+        post["errors"].append(f"environ: {type(exc).__name__}: {exc}")
+
+    try:
+        _n_before = _m2_atexit_ncallbacks()
+        _unreg = []
+        for _f in list(captured_atexit or []):
+            _rec = {"module": getattr(_f, "__module__", None),
+                    "qualname": getattr(_f, "__qualname__", repr(_f))}
+            _atexit.unregister(_f)
+            _unreg.append(_rec)
+        _n_after = _m2_atexit_ncallbacks()
+        post["atexit"] = {
+            "ncallbacks_before_unregister": _n_before,
+            "ncallbacks_after_unregister": _n_after,
+            "unregistered_this_round": _unreg,
+            "baseline_ncallbacks": baseline.get("atexit_ncallbacks"),
+            "matches_baseline": _n_after == baseline.get("atexit_ncallbacks"),
+            "note": ("只注销本轮导入窗口内新增登记的回调；导入窗口之外登记的回调不在 "
+                     "captured_atexit 内，不被触碰——不无差别清空外来回调")}
+    except BaseException as exc:
+        post["errors"].append(f"atexit: {type(exc).__name__}: {exc}")
+    return post
+
+
+def _m2_execute_round(branch, _probe=None):
+    """隔离夹具上经生产入口跑一轮 M2 场景（branch ∈ 1,2），只执行与取数。
+
+    安全闸：进 `PipelineRunner.run()` 前核 `_earliest_rerun_step()`，只许
+    completion_report/delivery，绝不进入会触发 TTS/渲染的路径。
+
+    本轮（2026-12-09 补验第二批）的纪律：
+      * 全部输出名在动手前固定并逐一核在位，存在的即拒绝覆盖（不 rmtree 重建）；
+      * 测试内部 stdout/stderr 走实时落盘流（每次 write 即 flush），异常全文即时
+        落盘，不在内存攒到结束；**本地夹具处理（ffmpeg）的输出同样落盘保留**；
+      * 生产入口的正常返回 / SystemExit / 其他异常三分记录，未取得退出码记 None；
+        外层测试进程、生产入口、报告子进程三层退出码分别记录；
+      * **主异常不得被转成普通结果，也不得被取证回调的失败顶替**：即时落盘后原样
+        抛出，完成必要恢复后保留原始异常身份；清理／取数／写证／侧记失败只作次级
+        错误记录；
+      * 保护范围自**修改模块全局之前**开始；finally 中每一步各自兜错，任何一步失败
+        都不得截断其余必要恢复；
+      * **恢复与取数分离**：每项资源的真实恢复与它的后置状态取数是两个独立步骤；
+        取数失败只记该项失败，不得阻断其余必要动作；已尝试过的项不重试（尤其不
+        二次关闭同一句柄）；
+      * 恢复后核验**实际后置状态**：原跟踪器对象、句柄无效且读回不再被阻断、
+        **释放前持有的原心跳线程对象**（不是释放后被置空的 `_thread`）、锁文件与
+        stop 状态、模块全局、共享 ctypes 签名、进程级 stdout/stderr/sys.path/
+        环境键集合/退出回调；不以"调用没抛错"当作已恢复；
+      * **进程状态基线在导入生产模块之前建立**——导入本身就会改这些面。
+
+    `_probe` 仅供本轮局部生命周期探针使用（默认 None，正式两支用例不传）：
+      * `sync_action_raise`：测试侧同步动作在**真实资源已取得之后**抛出的主异常实例；
+      * `block_exception_file`：把异常全文落点占成目录，使取证回调自身必然失败
+        （验证"取证失败不顶替主异常"）；
+      * `block_evidence`：把证据目标占成目录，使证据写入必然失败（与主异常并存时走
+        双重失败腿）；
+      * `block_evidence`：把证据目标占成目录，使证据写入必然失败（与主异常并存时走
+        双重失败腿）；
+      * `exc_sink_raise`：取证回调在完成记录之后自身抛出的异常实例（验证"取证失败
+        不顶替主异常、不切断后续恢复"）；
+      * `post_state_read_raise`：`{后置取数步骤名: 异常实例}`，使指定的后置**取数**
+        步骤失败（验证取数失败不阻断其余必要恢复）。
+    五个位点都不替换生产函数、不改返回值、不改指纹、不改审计结论、不改锁实现。
+    """
+    import atexit as _atexit
+    import collections as _col
+    import contextlib as _ctl
+    import re as _re
+    import shutil as _sh
+    import subprocess as _sp
+    import tempfile as _tf
+    import threading as _thr
+    import traceback as _tb
+    from datetime import timedelta as _td
+
+    # ── 进程状态基线：必须在导入生产模块**之前**建立。导入本身会换 stdout/stderr、
+    #    往 sys.path 插条目、往 os.environ 注入键、并登记退出回调；基线建在导入之后
+    #    等于把这批变化当成"本来如此"，同进程内无从证明已复原。──
+    _proc_baseline = {
+        "stdout": sys.stdout, "stderr": sys.stderr,
+        "sys_path_counter": _col.Counter(sys.path),
+        # 有序基线：旧形制只比 Counter，导入把条目插到前面而顺序错位时检不出。
+        "sys_path_list": list(sys.path),
+        "environ_keys": frozenset(os.environ.keys()),
+        # 基线值只在内存中持有，用于还原被 `.local` 覆盖的同名键；证据与日志全程不落值。
+        "environ_values": dict(os.environ),
+        "atexit_ncallbacks": _m2_atexit_ncallbacks(),
+    }
+    _atexit_captured = []
+    _atexit_register_orig = _atexit.register
+
+    def _atexit_register_capture(func, *a, **kw):
+        # 透明捕获：登记照常发生（返回值原样透传），只把被登记对象记下来供 finally 识别。
+        _atexit_captured.append(func)
+        return _atexit_register_orig(func, *a, **kw)
+
+    _import_exc = None
+    _atexit.register = _atexit_register_capture
+    try:
+        import pipeline_runner as _pr
+        import _script_env as _sea
+        import enhance_video_audio as _eva
+    except BaseException as exc:
+        _import_exc = exc
+    finally:
+        _atexit.register = _atexit_register_orig
+
+    _proc_after_import = {
+        "stdout": sys.stdout, "stderr": sys.stderr,
+        "sys_path_added": list((_col.Counter(sys.path)
+                                - _proc_baseline["sys_path_counter"]).elements()),
+        "environ_keys_added": sorted(frozenset(os.environ.keys())
+                                     - _proc_baseline["environ_keys"]),
+        # 同名键被 `.local` 覆盖：键集合不变而值已变，旧形制按"新增键"处理会漏掉它，
+        # 原值永久丢失却报"已复原"。这里只记键名。
+        "environ_keys_overridden": sorted(
+            _k for _k in _proc_baseline["environ_keys"]
+            if _k in os.environ
+            and os.environ[_k] != _proc_baseline["environ_values"].get(_k)),
+        "atexit_ncallbacks": _m2_atexit_ncallbacks(),
+        "atexit_captured": [{"module": getattr(f, "__module__", None),
+                             "qualname": getattr(f, "__qualname__", repr(f))}
+                            for f in _atexit_captured],
+    }
+    # 落证据的副本只带可序列化读数（流对象本身留给复原逻辑，不进证据）。
+    _proc_after_import_evidence = dict(_proc_after_import)
+    _proc_after_import_evidence["stdout_repr"] = repr(sys.stdout)[:200]
+    _proc_after_import_evidence["stderr_repr"] = repr(sys.stderr)[:200]
+    _proc_after_import_evidence.pop("stdout", None)
+    _proc_after_import_evidence.pop("stderr", None)
+    if _import_exc is not None:
+        # 导入中途失败：已发生的那部分进程状态变化同样要复原，再原样抛出。
+        _m2_restore_process_state(_proc_baseline, _proc_after_import, _atexit_captured)
+        raise _import_exc
+
+    # ── 准备阶段（导入之后、主体 try 之前）同样在恢复保护之内：这批动作任何一处失败都
+    #    不得把导入链引入的进程状态变化留在进程里（旧形制它们悬在保护之外，失败即泄漏）。──
+    _prep_exc = None
+    ev = None
+    try:
+        probe = _probe or {}
+        real_root = Path(_pr.ROOT)
+        ev = Path(os.environ.get("A1_CHAIN_EVIDENCE_DIR")
+                  or (real_root / "过程产物" / "临时产物" / "_取证"
+                      / f"A1M2支{branch}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"))
+        ev.mkdir(parents=True, exist_ok=True)
+        fx = ev / "m2_fixture"
+        stdout_path = ev / f"M2支{branch}.stdout.txt"
+        stderr_path = ev / f"M2支{branch}.stderr.txt"
+        exc_path = ev / f"M2支{branch}.exception.txt"
+        ev_path = ev / "m2_evidence.json"
+        ff_out_path = ev / f"M2支{branch}.fixture_ffmpeg.stdout.txt"
+        ff_err_path = ev / f"M2支{branch}.fixture_ffmpeg.stderr.txt"
+        dual_path = ev / "m2_dual_failure.txt"
+        final_path = ev / "m2_final_exit.txt"
+        reserved = [fx, stdout_path, stderr_path, exc_path, ev_path,
+                    Path(str(ev_path) + ".write_error.txt"),
+                    ff_out_path, ff_err_path, dual_path, final_path]
+        _existing = [str(p) for p in reserved if p.exists()]
+        if _existing:
+            raise RuntimeError(f"M2 输出名启动前固定，已存在即拒绝覆盖：{_existing}")
+        fx.mkdir(parents=True)
+        if probe.get("block_evidence"):
+            # P-INJ-B：证据目标占成目录 → 写入必失败（与主异常并存时走双重失败腿）
+            ev_path.mkdir()
+        if probe.get("block_exception_file"):
+            # P-INJ-C：异常全文落点占成目录 → 取证回调自身必然失败（验证不顶替主异常）
+            exc_path.mkdir()
+        _psr = probe.get("post_state_read_raise") or {}
+
+        def _maybe_raise_post(step):
+            """P-INJ-D：只让指定的**后置取数**步骤失败；真实恢复动作不受影响。"""
+            _e = _psr.get(step)
+            if _e is not None:
+                raise _e
+
+        media_src = real_root / "成果文件" / "_测试产物隔离" / "compiler-test.mp4"
+        srt_src = real_root / "成果文件" / "_测试产物隔离" / "compiler-test.srt"
+        if not (media_src.exists() and srt_src.exists()):
+            _syn = ev / "synthetic_media"
+            _syn.mkdir(parents=True, exist_ok=True)
+            media_src = _syn / "synthetic.mp4"
+            srt_src = _syn / "synthetic.srt"
+            if not media_src.exists():
+                _ff = _sh.which("ffmpeg")
+                if not _ff:
+                    raise AssertionError("ffmpeg 不在 PATH，无法生成合成测试媒体")
+                import math as _math
+                import wave as _wave
+                _wav = _syn / "_synth_audio.wav"
+                _sr, _dur = 44100, 10.4
+                with _wave.open(str(_wav), "wb") as _wf:
+                    _wf.setnchannels(1)
+                    _wf.setsampwidth(2)
+                    _wf.setframerate(_sr)
+                    _frames = bytearray()
+                    for _i in range(int(_sr * _dur)):
+                        _t = _i / _sr
+                        _inside = (0.6 <= (_t % 2) <= 1.8) and _t < 10.0
+                        _v = int(16000 * _math.sin(2 * _math.pi * 440 * _t)) if _inside else 0
+                        _frames += int(_v).to_bytes(2, "little", signed=True)
+                    _wf.writeframes(bytes(_frames))
+                _rr = _sp.run([_ff, "-y", "-f", "lavfi", "-i",
+                               "testsrc2=size=640x360:rate=25:duration=10.4",
+                               "-i", str(_wav), "-map", "0:v:0", "-map", "1:a:0",
+                               "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                               "-b:v", "900k", "-minrate", "900k", "-maxrate", "900k",
+                               "-bufsize", "1800k", "-c:a", "aac", "-b:a", "128k",
+                               "-t", "10.4", str(media_src)], capture_output=True, timeout=180)
+                if _rr.returncode != 0 or not media_src.exists():
+                    raise AssertionError("合成测试媒体夹具生成失败")
+            if not srt_src.exists():
+                srt_src.write_text(
+                    "1\n00:00:00,500 --> 00:00:01,900\n第一段测试旁白内容\n\n"
+                    "2\n00:00:02,500 --> 00:00:03,900\n第二段测试旁白内容\n\n"
+                    "3\n00:00:04,500 --> 00:00:05,900\n第三段测试旁白内容\n\n"
+                    "4\n00:00:06,500 --> 00:00:07,900\n第四段测试旁白内容\n\n"
+                    "5\n00:00:08,500 --> 00:00:09,900\n第五段测试旁白内容\n\n",
+                    encoding="utf-8")
+        for _p in (media_src, srt_src):
+            if not _p.exists():
+                raise AssertionError(f"非业务测试媒体不在位：{_p}")
+
+        name = f"M2支{branch}夹具"
+        video_name, srt_name = f"{name}.mp4", f"{name}.srt"
+        _GLOBALS = ("ROOT", "OUTPUT_DIR", "DELIVERY_REGISTRY", "LOG_DIR",
+                    "HTML_BASE", "TEMP_BASE")
+
+        result = {"branch": branch, "evidence_dir": str(ev), "fixture_root": str(fx),
+                  "reserved_outputs": [str(p) for p in reserved],
+                  "evidence_file": {"path": str(ev_path)},
+                  "probe_injection": {k: (repr(v) if k == "sync_action_raise" else v)
+                                      for k, v in probe.items()},
+                  "cleanup": [], "secondary_errors": [], "run_outcome": None,
+                  "fatal_exception": None, "win_handle_close": None,
+                  "project_lock": None, "globals_restored": None,
+                  "trace_post_state": None, "ctypes_signature_post_state": None,
+                  "streams": None, "exit_codes": None,
+                  "process_state_baseline": {
+                      "stdout_repr": repr(_proc_baseline["stdout"])[:200],
+                      "stderr_repr": repr(_proc_baseline["stderr"])[:200],
+                      "sys_path_len": sum(_proc_baseline["sys_path_counter"].values()),
+                      "environ_key_count": len(_proc_baseline["environ_keys"]),
+                      "atexit_ncallbacks": _proc_baseline["atexit_ncallbacks"]},
+                  "process_state_after_import": _proc_after_import_evidence,
+                  "process_state_post": None, "atexit_callback": None,
+                  "final_exit": None}
+    except BaseException as exc:
+        _prep_exc = exc
+
+    if _prep_exc is not None:
+        # 准备阶段失败：先落失败现场（写不动只记录），再复原导入链引入的进程状态变化，
+        # 最后**原样**抛出——后续记录失败不得顶替它。
+        _prep_side = []
+        try:
+            if ev is not None and ev.is_dir():
+                (ev / "m2_prepare_failure.txt").write_text(
+                    f"{type(_prep_exc).__name__}: {_prep_exc}\n" + _tb.format_exc(),
+                    encoding="utf-8")
+        except BaseException as exc2:
+            _prep_side.append(f"{type(exc2).__name__}: {exc2}")
+        _prep_post = _m2_restore_process_state(_proc_baseline, _proc_after_import,
+                                               _atexit_captured)
+        _add = getattr(_prep_exc, "add_note", None)
+        if callable(_add) and (_prep_side or _prep_post.get("errors")):
+            _add(f"[M2] 准备阶段失败后的恢复读数：{_prep_post}；侧记错误：{_prep_side}")
+        raise _prep_exc
+    saved_globals = {}
+    k32_baseline = None
+    original_exc = None
+    evidence_write_error = None
+    out_stream = err_stream = None
+    runner = None
+    sync_state = None
+    disarm = None
+    # 逐项幂等标记：**进入该项时**即置位——已尝试过的项绝不重试（尤其不二次关闭句柄），
+    # 未尝试的项由 finally 兜底补做。旧形制的单一 `done` 提前置位会让"前半失败"直接
+    # 令兜底空转。
+    released = {"trace_restore": False, "win_handle_close": False,
+                "project_lock_release": False}
+    obs = {"returned_normally": False, "system_exit": False,
+           "system_exit_code_raw": None, "run_rc": None,
+           "return_value_repr": None, "exception_type": None,
+           "exception_message": None, "exception_traceback": None}
+
+    def _release_run_resources():
+        """跟踪状态／真实文件句柄／项目锁／退出回调的恢复，逐项记录并核验实际后置状态。
+
+        必须在生产入口返回后、证据取数**之前**执行：支1 的拒读句柄压着槽位件，
+        撤销后同一实物已改名回候选位，此时句柄未关会让候选位的 sha 取数失败。
+        异常路径由外层 finally 再调一次（已尝试过的项幂等空转，未尝试的项补做）。
+
+        每项拆成「真实恢复」与「后置状态取数」两个独立步骤（2026-12-09 补验第二批）：
+        真实恢复一完成就把读数落进 result，取数失败只记该项失败，不得阻断其余项；
+        反过来，已尝试过的真实恢复绝不重试——重试关闭同一句柄可能关掉别人的句柄。
+        """
+        # ① 跟踪器
+        if not released["trace_restore"]:
+            released["trace_restore"] = True
+            if disarm is not None:
+                _m2_run_cleanup(result, "trace_restore", disarm)
+            else:
+                result["cleanup"].append({"step": "trace_restore", "ok": True,
+                                          "error": None, "traceback": None,
+                                          "note": "本轮未武装跟踪，无可恢复项"})
+
+            def _trace_post():
+                _maybe_raise_post("trace_post_state_read")
+                _prev = (sync_state or {}).get("prev_trace")
+                result["trace_post_state"] = {
+                    "prev_trace_repr": repr(_prev),
+                    "current_trace_repr": repr(sys.gettrace()),
+                    "restored_to_previous": sys.gettrace() is _prev}
+            _m2_run_cleanup(result, "trace_post_state_read", _trace_post)
+
+        # ② 真实文件句柄
+        if not released["win_handle_close"]:
+            released["win_handle_close"] = True
+            _h = (sync_state or {}).get("handle")
+            if _h:
+                def _do_close():
+                    # 真实恢复：只关一次；结果立即落 result，不等后面的取数。
+                    result["win_handle_close"] = _m2_close_win_handle(_h)
+                _m2_run_cleanup(result, "win_handle_close", _do_close)
+
+                def _do_readback():
+                    _maybe_raise_post("win_handle_readback")
+                    rec = result.get("win_handle_close")
+                    if not isinstance(rec, dict):
+                        rec = {"close_attempted": True, "close_record_missing": True}
+                        result["win_handle_close"] = rec
+                    rec["readback_after_close"] = _m2_verify_read_unblocked(
+                        [_h.get("path"), _h.get("candidate_path")])
+                    rec["readback_unblocked"] = bool(
+                        [r for r in rec["readback_after_close"] if r.get("read_ok")])
+                _m2_run_cleanup(result, "win_handle_readback", _do_readback)
+            else:
+                result["win_handle_close"] = {
+                    "absent": True,
+                    "reason": "本支同步动作未创建真实文件句柄（支2 改字节、不持句柄）"}
+
+        # ③ 项目锁与本轮自身登记的退出回调
+        if not released["project_lock_release"]:
+            released["project_lock_release"] = True
+            _lk = getattr(runner, "lock", None) if runner is not None else None
+            if _lk is not None:
+                # 释放**之前**持有原心跳线程引用：release() 会把 `_thread` 置空，
+                # 释放后再读只会拿到 None，"线程已停"就成了恒真读数。
+                _orig_thread = getattr(_lk, "_thread", None)
+
+                def _do_lock():
+                    result["project_lock"] = {"released": None,
+                                              "lock_path": str(_lk.path)}
+                    _lk.release()
+                    result["project_lock"]["released"] = True
+                _m2_run_cleanup(result, "project_lock_release", _do_lock)
+
+                def _do_lock_post():
+                    _maybe_raise_post("project_lock_post_state")
+                    _pl = result.get("project_lock")
+                    if not isinstance(_pl, dict):
+                        _pl = {"released": None, "lock_path": str(_lk.path),
+                               "release_record_missing": True}
+                        result["project_lock"] = _pl
+                    _pl.update({
+                        "lock_file_exists_after": Path(_lk.path).exists(),
+                        "heartbeat_thread_original_repr": repr(_orig_thread),
+                        # 核的是**释放前持有的原线程对象**，不是释放后被置空的属性。
+                        "heartbeat_thread_after": repr(_orig_thread),
+                        "heartbeat_thread_alive_after": bool(
+                            _orig_thread is not None and _orig_thread.is_alive()),
+                        "heartbeat_thread_attr_after_release": repr(
+                            getattr(_lk, "_thread", None)),
+                        # 独立手段复核真实终态：除被释放方自己的 is_alive() 外，另按
+                        # 活动线程列表现读一次，不以"字段被清"当作线程已停。
+                        "heartbeat_thread_in_active_threads": bool(
+                            _orig_thread is not None
+                            and any(_t is _orig_thread for _t in _thr.enumerate())),
+                        "active_thread_names": sorted(
+                            _t.name for _t in _thr.enumerate()),
+                        "stop_event_set": bool(_lk._stop.is_set()),
+                        "holder_after": _lk.holder()})
+                _m2_run_cleanup(result, "project_lock_post_state", _do_lock_post)
+
+                def _do_atexit():
+                    _maybe_raise_post("atexit_unregister")
+                    _n0 = _m2_atexit_ncallbacks()
+                    _atexit.unregister(_lk.release)
+                    result["atexit_callback"] = {
+                        "target": "runner.lock.release",
+                        "ncallbacks_before_unregister": _n0,
+                        "ncallbacks_after_unregister": _m2_atexit_ncallbacks(),
+                        "unregistered": True}
+                _m2_run_cleanup(result, "atexit_unregister", _do_atexit)
+            else:
+                result["project_lock"] = {
+                    "absent": True, "reason": "run() 未走到取锁即结束，锁对象未建立"}
+
+    def _exc_sink(o):
+        """主异常即时落盘：不等 finally，不等证据写入。"""
+        result["run_outcome"] = o
+        result["run_rc"] = o.get("run_rc")
+        result["exit_codes"] = {
+            "outer_test_process": None,
+            "production_entry_system_exit": o.get("system_exit_code_raw"),
+            "production_entry_run_rc": o.get("run_rc"),
+            "report_subprocess": None,
+            "note": "主异常路径：报告子进程读数未取得，记 None"}
+        # 失败现场必须记下**当时已取得的真实资源**，否则事后无从判断恢复是不是真做了。
+        result["trigger"] = {k: (sync_state or {}).get(k)
+                             for k in ("fired", "witness", "action_error", "readings")}
+        _hh = (sync_state or {}).get("handle")
+        result["resources_at_failure"] = {
+            "trace_armed": disarm is not None,
+            "win_handle_held": bool(_hh),
+            "win_handle_path": (_hh or {}).get("path"),
+            "project_lock_object": repr(getattr(runner, "lock", None)),
+            "lock_file_exists_at_failure": (
+                Path(runner.lock.path).exists()
+                if getattr(runner, "lock", None) is not None else None),
+            "module_globals_modified": bool(saved_globals),
+            "streams_open": bool(out_stream is not None and err_stream is not None)}
+        try:
+            exc_path.write_text(o.get("exception_traceback") or "", encoding="utf-8")
+            result["fatal_exception_file"] = str(exc_path)
+        except BaseException as exc2:
+            result["fatal_exception_file_write_error"] = (
+                f"{type(exc2).__name__}: {exc2}")
+        # P-INJ-E：让取证回调在完成记录之后**自身失败**——验证"取证失败不顶替主异常"。
+        _sink_raise = probe.get("exc_sink_raise")
+        if _sink_raise is not None:
+            raise _sink_raise
+
+    try:
+        # ── 保护范围自此开始：模块全局的修改必须在保护内（旧形制在 try 之前就改，
+        #    其后任何异常都会把真实仓全局留在被改状态）。──
+        for _k in _GLOBALS:
+            saved_globals[_k] = getattr(_pr, _k)
+        _pr.ROOT = fx
+        _pr.OUTPUT_DIR = fx / "成果文件" / "视频"
+        _pr.DELIVERY_REGISTRY = fx / "成果文件" / "交付登记.json"
+        _pr.LOG_DIR = fx / "过程产物" / "日志"
+        _pr.HTML_BASE = fx / "程序文件" / "源码" / "hyperframes"
+        _pr.TEMP_BASE = fx / "过程产物" / "临时产物"
+        k32_baseline = _m2_capture_k32_sigs()
+
+        out_stream = _M2Stream(stdout_path, mirror=sys.stdout)
+        err_stream = _M2Stream(stderr_path, mirror=sys.stderr)
+        cfg_path = fx / f"cfg_{name}.json"
+        cfg_path.write_text(json.dumps({
+            "paths": {"html_project": name, "temp_subdir": f"{name}_audio",
+                      "video_name": video_name, "subtitle_name": srt_name},
+            "video_duration": 43.0,
+            "tts_enabled": True,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        (_pr.HTML_BASE / name).mkdir(parents=True, exist_ok=True)
+        (_pr.HTML_BASE / name / "index.html").write_text(
+            "<!doctype html><html><body>M2 夹具</body></html>", encoding="utf-8")
+        _pr.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        (fx / "成果文件" / "字幕").mkdir(parents=True, exist_ok=True)
+        _sh.copyfile(srt_src, fx / "成果文件" / "字幕" / srt_name)
+
+        r = _pr.PipelineRunner(cfg_path, html_project=name, gate_mode="render",
+                               acceptance_mode="production")
+        r.temp_dir.mkdir(parents=True, exist_ok=True)
+        # render_raw 取 ≤2s 真实片段（inspect_frame_content 对 ≤2s 判
+        # NOT_APPLICABLE，不抽帧、不落证据目录外）。
+        _ff = _sh.which("ffmpeg")
+        if not _ff:
+            raise AssertionError("ffmpeg 不在 PATH，无法造 render_raw 夹具")
+        # 本地夹具处理的输出不得丢弃（旧形制 capture_output=True 把 stdout/stderr 全部
+        # 丢在内存里，用例失败时无从复核）：完整命令、cwd、退出码与两侧输出全部落盘。
+        _ff_cmd = [_ff, "-y", "-i", str(media_src), "-t", "1.0",
+                   "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac",
+                   str(r.render_raw)]
+        with open(ff_out_path, "x", encoding="utf-8", errors="replace",
+                  newline="") as _fo, \
+                open(ff_err_path, "x", encoding="utf-8", errors="replace",
+                     newline="") as _fe:
+            _r = _sp.run(_ff_cmd, stdout=_fo, stderr=_fe, cwd=str(fx), timeout=180)
+        result["fixture_media"] = {
+            "cmd": _ff_cmd, "cmd_str": " ".join(_ff_cmd), "cwd": str(fx),
+            "returncode": _r.returncode,
+            "stdout_file": str(ff_out_path),
+            "stdout_size_bytes": ff_out_path.stat().st_size,
+            "stderr_file": str(ff_err_path),
+            "stderr_size_bytes": ff_err_path.stat().st_size,
+            "render_raw_exists": r.render_raw.exists()}
+        if _r.returncode != 0 or not r.render_raw.exists():
+            raise AssertionError("render_raw 夹具生成失败")
+
+        work = r.temp_dir / "postprocess_product.mp4"
+        _sh.copyfile(media_src, work)          # 新 mtime ＝ 本轮写出时刻
+        cand = _sea.delivery_candidate_path(r.temp_dir, video_name)
+        cand.parent.mkdir(parents=True, exist_ok=True)
+        with _ctl.redirect_stdout(out_stream):
+            sealed = _eva._commit_delivery_slot(work, cand, r.temp_dir, stage="candidate")
+        if not sealed:
+            raise AssertionError("候选封存失败（生产落槽函数返回 False）")
+        marker = _m2_read_json_opt(r.temp_dir / _sea.DELIVERY_COMMIT_MARKER) or {}
+        sealed_at = marker.get("sealed_at")
+        art = {"path": str(cand), "size_bytes": cand.stat().st_size,
+               "sha256": _m2_sha_opt(cand)}
+
+        st = r.state
+        st.data.setdefault("steps", {})
+        t0 = datetime.fromisoformat(sealed_at)
+        pp_started = (t0 - _td(seconds=5)).isoformat()
+        pp_completed = (t0 + _td(seconds=1)).isoformat()
+        for step in ("preflight", "tts", "timeline", "preview", "render", "verify",
+                     "visual_check", "postprocess", "delivery"):
+            st.data["steps"][step] = {
+                "status": "passed", "started": pp_started, "completed": pp_completed,
+                "input_fingerprint": r._fingerprint(step),
+            }
+        st.data["verifications"] = {"media_qa_final": {
+            "passed": True, "untested": [], "not_applicable": [], "errors": [],
+            "measured_artifact": art,
+            "media_facts": {"subtitle_timestamp_source": {
+                "scenes_total": 5, "asr_forced": 5, "asr_forced_ratio": 1.0,
+                "threshold_ratio": 0.8, "punct_gap": 0, "char_prop": 0}},
+        }}
+        st.data["verifications_expected"] = ["media_qa_final"]
+        st.save()
+        # 交付说明在位（真实报告六维审计 d6 需要）：报告过审才轮到发布点。
+        notes = _pr.ROOT / "成果文件" / f"交付说明_{name}.md"
+        notes.write_text("## 基本信息\n\nM2 反向证据夹具。\n", encoding="utf-8")
+
+        result["fixture_artifact"] = art
+        result["sealed_at"] = sealed_at
+
+        # ── 安全闸：只许 completion_report/delivery，且本夹具预期恰为 completion_report ──
+        with _ctl.redirect_stdout(out_stream):
+            dirty, reason = r._earliest_rerun_step()
+        if dirty not in ("completion_report", "delivery"):
+            raise AssertionError(
+                f"M2 安全闸：最早失效步为 {dirty!r}（{reason}），不在安全名单内；"
+                "本轮拒绝进入会触发 TTS/渲染的路径")
+        if dirty != "completion_report":
+            raise AssertionError(
+                f"M2 安全闸：最早失效步为 {dirty!r}（{reason}），预期 completion_report；"
+                "偏离预期即中止，不进 run()")
+        result["dirty"], result["dirty_reason"] = dirty, reason
+
+        _base_action = (_m2_action_unmeasurable if branch == 1 else _m2_action_identity)
+        _inj = probe.get("sync_action_raise")
+
+        def _action_with_probe(slot_path, candidate_path, state):
+            _base_action(slot_path, candidate_path, state)
+            if _inj is not None:
+                # P-INJ-A：真实资源（拒读句柄）已取得之后，在**测试侧**同步动作内抛主异常
+                raise _inj
+
+        action = _action_with_probe if _inj is not None else _base_action
+        runner = r
+        sync_state, disarm = _m2_arm_publish_sync(r, action)
+
+        def _log_snapshot():
+            return set(_pr.LOG_DIR.glob("*.log")) if _pr.LOG_DIR.exists() else set()
+
+        before_logs = _log_snapshot()
+        result["atexit_ncallbacks_before_run"] = _m2_atexit_ncallbacks()
+        # 生产入口只在此处被观察：正常返回 / SystemExit 记入 obs；其他异常即时落盘后
+        # **原样抛出**（不再被转成普通结果继续往下走）。
+        _m2_observe_production_entry(r.run, out_stream, err_stream,
+                                     obs=obs, exc_sink=_exc_sink)
+        result["run_outcome"] = obs
+        result["run_rc"] = obs["run_rc"]
+        # 资源必须在此刻释放（先于任何读槽位/候选字节的取数），异常路径由 finally 兜底。
+        _release_run_resources()
+        result["released_before_evidence_read"] = all(released.values())
+
+        calls = []
+        for f in sorted(_log_snapshot() - before_logs):
+            _read_err = None
+            try:
+                lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as exc:
+                # 报告日志读不回来必须显式点名，不得 continue 后当"没有这条日志"签发干净。
+                _read_err = f"{type(exc).__name__}: {exc}"
+                lines = []
+            tail = "\n".join(lines[-8:])
+            m = _re.search(r"exit_code:\s*(-?\d+)", tail)
+            # 命令整行保留：旧形制按 200 字截断，会把 --delivery-target 之后的
+            # 参数整段切掉，证据里只剩半条命令。
+            _cmd_line = lines[0] if lines else ""
+            calls.append({"log": f.name, "cmd": _cmd_line,
+                          "cmd_len": len(_cmd_line), "cmd_truncated": False,
+                          "cwd_line": lines[1] if len(lines) > 1 else "",
+                          "exit_code_line": next(
+                              (ln for ln in reversed(lines)
+                               if "exit_code:" in ln), None),
+                          "tail": tail, "read_error": _read_err,
+                          "exit_code": int(m.group(1)) if m else None})
+
+        def _file_face(p):
+            return {"path": str(p), "exists": Path(p).exists(),
+                    "sha256": _m2_sha_opt(p), "stat": _m2_stat_opt(p)}
+
+        slot = _pr.OUTPUT_DIR / video_name
+        cand_p = _sea.delivery_candidate_path(r.temp_dir, video_name)
+        reg_entries = []
+        if _pr.DELIVERY_REGISTRY.exists():
+            try:
+                _d = json.loads(_pr.DELIVERY_REGISTRY.read_text(encoding="utf-8"))
+                reg_entries = [e for e in _d.get("deliveries", [])
+                               if isinstance(e, dict) and e.get("video") == video_name]
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                reg_entries = [{"_registry_read_error": True}]
+        rep_path = r.temp_dir / "completion_report.json"
+        rep = _m2_read_json_opt(rep_path)
+
+        reparse = []
+        stack = [fx]
+        while stack:
+            cur = stack.pop()
+            for entry in os.scandir(cur):
+                try:
+                    is_rp = bool(entry.stat(follow_symlinks=False)
+                                 .st_file_attributes & 0x400)
+                except OSError:
+                    is_rp = False
+                if is_rp:
+                    try:
+                        _tgt = os.readlink(entry.path)
+                    except OSError:
+                        _tgt = None
+                    reparse.append({"path": entry.path, "target": _tgt})
+                elif entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+
+        result.update({
+            "module_sources": {"pipeline_runner": _pr.__file__,
+                               "enhance_video_audio": _eva.__file__,
+                               "_script_env": _sea.__file__,
+                               "interpreter": sys.executable,
+                               "python_version": sys.version},
+            # 本进程解析到的临时目录：本轮驱动把 TMP/TEMP 指到证据目录内，故此值通常是
+            # **重定向后的 sys_tmp**，不是宿主系统临时目录——不得据此宣称宿主临时区无写入。
+            "tempfile_gettempdir": _tf.gettempdir(),
+            "tempfile_gettempdir_note": ("本进程 TMP/TEMP 解析值；若驱动重定向则指向证据目录内 "
+                                         "sys_tmp，非宿主系统临时目录"),
+            "trigger": {k: sync_state.get(k)
+                        for k in ("fired", "witness", "action_error", "readings")},
+            # 未取得退出码即 None：正常返回与异常抛出都没有退出码，不填默认 0。
+            "run_rc": obs["run_rc"],
+            "calls": calls,
+            "state_step_error": ((r.state.data.get("steps", {})
+                                  or {}).get("completion_report", {}) or {}).get("error"),
+            "slot": _file_face(slot),
+            "candidate": _file_face(cand_p),
+            "registry_entries": reg_entries,
+            "publication_marker": _m2_read_json_opt(
+                r.temp_dir / _sea.DELIVERY_PUBLICATION_MARKER),
+            "delivery_published_in_state": "delivery_published" in (r.state.data or {}),
+            "report": {"path": str(rep_path), "exists": rep_path.exists(),
+                       "status": (rep or {}).get("status"),
+                       "video_file_node": ((rep or {}).get("data_sources")
+                                           or {}).get("video_file") or {}},
+            "reparse_points_under_fixture": reparse,
+        })
+        result["exit_codes"] = {
+            # 外层测试进程的退出码由本轮驱动在子进程结束后写进 driver_meta，
+            # 测试内只占位 None，不得用任何内层读数顶替。
+            "outer_test_process": None,
+            "production_entry_system_exit": obs["system_exit_code_raw"],
+            "production_entry_run_rc": obs["run_rc"],
+            "report_subprocess": [c["exit_code"] for c in calls],
+        }
+    except BaseException as exc:
+        original_exc = exc
+        _tb_text = _tb.format_exc()
+        result["fatal_exception"] = {"type": type(exc).__name__,
+                                     "message": str(exc), "traceback": _tb_text,
+                                     "identity_id": id(exc)}
+        if obs.get("exc_sink_error"):
+            # 取证回调自身失败：记在**独立可复核位置**（secondary_errors），不顶替主异常。
+            result.setdefault("secondary_errors", []).append({
+                "step": "exc_sink",
+                "error": obs["exc_sink_error"],
+                "traceback": obs.get("exc_sink_error_traceback")})
+            result["fatal_exception"]["exc_sink_failed"] = True
+        if result.get("fatal_exception_file"):
+            # 已由生产入口异常点即时落盘，不重复写（避免覆盖更早、更贴近现场的全文）。
+            result["fatal_exception"]["file"] = result["fatal_exception_file"]
+            result["fatal_exception"]["file_source"] = "生产入口异常点即时落盘"
+        else:
+            try:
+                exc_path.write_text(_tb_text, encoding="utf-8")
+                result["fatal_exception"]["file"] = str(exc_path)
+            except BaseException as exc2:
+                result["fatal_exception"]["file_write_error"] = (
+                    f"{type(exc2).__name__}: {exc2}")
+    finally:
+        # 每一步各自兜错：**任何一步失败都不得截断其余必要恢复**（旧形制里 finally 里的
+        # stat／序列化／侧记一旦抛错，后面的流关闭与证据写入就全被跳过）。
+        _sec = result.setdefault("secondary_errors", [])
+
+        def _guard(step, fn):
+            try:
+                fn()
+            except BaseException as exc:
+                _sec.append({"step": step,
+                             "error": f"{type(exc).__name__}: {exc}",
+                             "traceback": _tb.format_exc()})
+
+        # ①②③ 跟踪状态／真实文件句柄／项目锁：正常路径已在取数前释放过，
+        #     此处只兜住异常路径（已释放则幂等空转）。
+        _guard("release_run_resources", _release_run_resources)
+
+        # ④ 被修改的模块全局（保护范围自修改之前开始，故此处必然持有原值）
+        def _do_globals():
+            if not saved_globals:
+                result["globals_restored"] = None
+                result["globals_post_state"] = {"note": "本轮未取得原全局，保护范围内未修改"}
+                return
+            for _k, _v in saved_globals.items():
+                setattr(_pr, _k, _v)
+            result["globals_restored"] = {
+                _k: getattr(_pr, _k) == saved_globals[_k] for _k in _GLOBALS}
+            result["globals_post_state"] = {_k: str(getattr(_pr, _k))
+                                            for _k in _GLOBALS}
+        _guard("module_globals_restore", _do_globals)
+
+        # ④b 共享 ctypes 签名（本轮动作与关闭核验都改过 kernel32 的 argtypes/restype）
+        def _do_k32():
+            if k32_baseline is None:
+                result["ctypes_signature_post_state"] = {"note": "本轮未取得基线签名"}
+                return
+            result["ctypes_signature_post_state"] = _m2_restore_k32_sigs(k32_baseline)
+        _guard("ctypes_signature_restore", _do_k32)
+
+        # ④c 进程级状态（stdout/stderr、sys.path、环境键集合、退出回调）：基线建在**导入
+        #     生产模块之前**，此处只复原本轮导入链引入的那部分，并用实际后置状态核验。
+        def _do_proc_state():
+            result["process_state_post"] = _m2_restore_process_state(
+                _proc_baseline, _proc_after_import, _atexit_captured)
+        _guard("process_state_restore", _do_proc_state)
+
+        # ⑤ 输出流：先取读数再关闭
+        def _face(_s, _p):
+            if _s is None:
+                return {"path": str(_p), "opened": False, "written_chars": None,
+                        "mirror_errors": None, "exists": _p.exists(),
+                        "size_bytes": _p.stat().st_size if _p.exists() else None}
+            return {"path": str(_p), "opened": True,
+                    "written_chars": _s.written_chars,
+                    "mirror_errors": list(_s.mirror_errors),
+                    "exists": _p.exists(),
+                    "size_bytes": _p.stat().st_size if _p.exists() else None}
+
+        def _do_streams_face():
+            result["streams"] = {"stdout": _face(out_stream, stdout_path),
+                                 "stderr": _face(err_stream, stderr_path),
+                                 "exception_file": {"path": str(exc_path),
+                                                    "exists": exc_path.exists()}}
+        _guard("streams_face", _do_streams_face)
+        for _nm, _s in (("stdout_stream_close", out_stream),
+                        ("stderr_stream_close", err_stream)):
+            if _s is not None:
+                _m2_run_cleanup(result, _nm, _s.close)
+        # ⑥ 证据写入：失败显式抛出，部分证据与失败现场保留、不删除
+        try:
+            _m2_write_evidence(ev_path, result)
+        except BaseException as exc:
+            evidence_write_error = exc
+
+    if original_exc is not None:
+        _dual_err = None
+        if evidence_write_error is not None:
+            # 原始异常优先：并存时另记现场；**侧记失败也不得顶替原始异常**，只作次级错误。
+            try:
+                dual_path.write_text(
+                    f"M2 证据写入失败：{evidence_write_error}\n"
+                    f"原始异常（优先抛出）：{type(original_exc).__name__}: "
+                    f"{original_exc}\n"
+                    + "".join(_tb.format_exception(type(original_exc), original_exc,
+                                                   original_exc.__traceback__)),
+                    encoding="utf-8")
+            except BaseException as exc2:
+                _dual_err = f"{type(exc2).__name__}: {exc2}"
+            result.setdefault("secondary_errors", []).append({
+                "step": "dual_failure_note",
+                "error": (f"证据写入失败：{evidence_write_error}"
+                          + (f"；侧记亦写失败：{_dual_err}" if _dual_err else "")),
+                "traceback": None})
+        # 最终可达出口：不依赖任何已关闭的流；写失败也不静默，并进抛出信息。
+        result["final_exit"] = _m2_final_exit(final_path, result, original_exc,
+                                              evidence_write_error, _dual_err)
+        if not result["final_exit"]["written"]:
+            _add_note = getattr(original_exc, "add_note", None)
+            if callable(_add_note):
+                _add_note(f"[M2] 最终可达出口写失败：{result['final_exit']['error']}")
+        raise original_exc
+    if evidence_write_error is not None:
+        result["final_exit"] = _m2_final_exit(final_path, result, None,
+                                              evidence_write_error, None)
+        raise evidence_write_error
+    return result
+
+
+def test_a1_m2_after_unmeasurable_retract() -> RegressionTestCase:
+    """用例：M2 支1（发布后实物不可测量）撤销调用的确定性反向证据（2026-12-08）。
+
+    未变异生产代码在真实文件条件下进入 `_publish_delivery_candidate` 的
+    `after is None` 分支：测试侧同步执行跟踪在真实发布完成、第二次身份测量开始
+    之前，以 C1 拒读共享句柄令槽位实物真实不可读（stat 在、读失败、改名放行），
+    原生产代码继续执行走该分支并撤销发布。反向证据（隔离副本上仅删除该分支的
+    撤销调用后重跑本用例）：测试完整结束，M2a5/M2a6 两条具名行为断言转红。
+    """
+    tc = RegressionTestCase(
+        "a1_m2_after_unmeasurable_retract",
+        "M2 支1 after is None：同步触发＋真实读取失败＋撤销调用反向证据",
+    )
+    try:
+        res = _m2_execute_round(1)
+        t1 = res.get("trigger") or {}
+        w = t1.get("witness") or {}
+        rd = (t1.get("readings") or {}).get("branch1_trigger") or {}
+        tc.assert_equal(t1.get("fired"), 1, "M2a1 同步触发恰一次")
+        tc.assert_true(t1.get("action_error") is None
+                       and w.get("co_name") == "_publish_delivery_candidate"
+                       and w.get("self_is_target") is True
+                       and w.get("source_line") == _M2_SYNC_SRC,
+                       f"M2a1b 触发落点三重核验成立（函数/实例/源行）：{w}")
+        tc.assert_true(rd.get("candidate_exists_at_trigger") is False
+                       and rd.get("slot_stat_at_trigger") is not None,
+                       "M2a2 触发时点在真实发布完成之后、第二次测量开始之前"
+                       "（候选已让位、槽位件在位）")
+        tc.assert_true(str(rd.get("read_probe", "")).startswith(("PermissionError", "OSError"))
+                       and rd.get("stat_still_ok") is True,
+                       f"M2a3 同步点构造真实读取失败且 stat 仍在：{rd.get('read_probe')}")
+        tc.assert_equal(res.get("run_rc"), 1, "M2a4 未变异生产入口判失败（真实退出码 1）")
+        tc.assert_true("发布后实物不可测量" in str(res.get("state_step_error") or ""),
+                       f"M2a4b 失败原因点名 after is None 分支：{res.get('state_step_error')}")
+        tc.assert_true(res["slot"]["exists"] is False,
+                       "M2a5 撤销动作已执行：槽位不留无背书件（摘掉撤销调用即红）")
+        tc.assert_true(res["candidate"]["exists"] is True
+                       and res["candidate"]["sha256"] == rd.get("slot_sha_at_trigger"),
+                       "M2a6 件退回候选位且字节逐字未变（摘掉撤销调用即红）")
+        tc.assert_equal(res.get("registry_entries"), [], "M2a7 台账无新增交付登记")
+        tc.assert_true(res.get("publication_marker") is None
+                       and res.get("delivery_published_in_state") is False,
+                       "M2a8 无发布留痕宣称（发布标记不存在、state 无 delivery_published）")
+        _node = (res.get("report") or {}).get("video_file_node") or {}
+        tc.assert_equal(_node.get("sha256"), rd.get("slot_sha_at_trigger"),
+                        "M2a9 真实报告与被测候选身份对应（报告 video_file.sha256 == 封存候选 sha）")
+        _rc_calls = [c for c in res.get("calls") or []
+                     if "generate_completion_report.py" in str(c.get("cmd", ""))]
+        # 报告日志缺失必须落成**具名失败**，不得 IndexError 截断后面的独立检查。
+        _rc0 = _rc_calls[0] if _rc_calls else {}
+        tc.assert_true(bool(_rc_calls)
+                       and _rc0.get("exit_code") == 0
+                       and _rc0.get("read_error") is None,
+                       f"M2a10 报告子进程真实退出码单独记录为 0（日志可读）："
+                       f"{[(c.get('exit_code'), c.get('read_error')) for c in _rc_calls]}")
+        _cl = res.get("cleanup") or []
+        tc.assert_true(bool(_cl) and all(c.get("ok") for c in _cl)
+                       and not (res.get("secondary_errors") or []),
+                       "M2a11 资源恢复逐项成功（跟踪/句柄/锁/全局/输出流），失败不吞、"
+                       f"finally 无次级错误：{[(c.get('step'), c.get('error')) for c in _cl]}"
+                       f" secondary={res.get('secondary_errors')}")
+        _hc = res.get("win_handle_close") or {}
+        tc.assert_true(_hc.get("closed_verified") is True
+                       and _hc.get("close_return") == 1
+                       and _hc.get("handle_info_return") == 0
+                       and _hc.get("handle_info_last_error") == 6
+                       and _hc.get("readback_unblocked") is True,
+                       "M2a12 真实文件句柄已关闭（GetHandleInformation 判该句柄已无效）"
+                       f"且关闭后真实读回成功、不再阻断取数：{_hc}")
+        tc.assert_equal(res.get("globals_restored"),
+                        {k: True for k in ("ROOT", "OUTPUT_DIR", "DELIVERY_REGISTRY",
+                                           "LOG_DIR", "HTML_BASE", "TEMP_BASE")},
+                        "M2a13 六个模块全局逐位复原")
+        _ec = res.get("exit_codes") or {}
+        tc.assert_true(_ec.get("production_entry_run_rc") == 1
+                       and _ec.get("production_entry_system_exit") == "1"
+                       and _ec.get("report_subprocess") == [0]
+                       and _ec.get("outer_test_process") is None,
+                       f"M2a14 三层退出码分别记录（外层由驱动写，测试内占位 None）：{_ec}")
+        _st = res.get("streams") or {}
+        tc.assert_true((_st.get("stdout") or {}).get("exists") is True
+                       and ((_st.get("stdout") or {}).get("size_bytes") or 0) > 0
+                       and not (_st.get("stdout") or {}).get("mirror_errors")
+                       and not (_st.get("stderr") or {}).get("mirror_errors"),
+                       f"M2a15 测试内部输出实时落盘（流文件在位且非空、镜像无错）：{_st}")
+        _cmd = _rc0.get("cmd", "")
+        tc.assert_true(_rc0.get("cmd_truncated") is False
+                       and len(_cmd) == _rc0.get("cmd_len")
+                       and "--delivery-target" in _cmd
+                       and "--state-file" in _cmd
+                       and "--output-file" in _cmd,
+                       f"M2a16 报告子进程完整命令已保存（未截断，含 --delivery-target）："
+                       f"len={_rc0.get('cmd_len')}")
+        _evf = Path((res.get("evidence_file") or {}).get("path", ""))
+        tc.assert_true(_evf.is_file() and _m2_read_json_opt(_evf) is not None,
+                       f"M2a17 证据文件在位且可解析：{_evf}")
+        _tp = res.get("trace_post_state") or {}
+        _ck = res.get("ctypes_signature_post_state") or {}
+        tc.assert_true(_tp.get("restored_to_previous") is True
+                       and bool(_ck)
+                       and all(isinstance(v, dict)
+                               and v.get("argtypes_restored") and v.get("restype_restored")
+                               for v in _ck.values()),
+                       "M2a18 进程级后置状态实测：跟踪器复原为原对象、共享 ctypes 签名逐项复原："
+                       f"trace={_tp} ctypes={_ck}")
+        _pl = res.get("project_lock") or {}
+        tc.assert_true(_pl.get("released") is True
+                       and _pl.get("lock_file_exists_after") is False
+                       and _pl.get("heartbeat_thread_alive_after") is False
+                       and _pl.get("stop_event_set") is True
+                       and _pl.get("holder_after") is None,
+                       f"M2a19 项目锁实际后置状态：锁文件不在位、心跳线程已停、holder 读回为空：{_pl}")
+        tc.mark_passed()
+    except Exception as exc:
+        import traceback
+        tc.mark_failed("a1_m2_after_unmeasurable_retract error: " + str(exc)
+                       + "\n" + traceback.format_exc())
+    return tc
+
+
+def test_a1_m2_identity_mismatch_retract() -> RegressionTestCase:
+    """用例：M2 支2（发布前后实物身份不同）撤销调用的确定性反向证据（2026-12-08）。
+
+    未变异生产代码在真实文件条件下进入 `_publish_delivery_candidate` 的
+    `not identity_ok` 分支：测试侧同步执行跟踪在第二次身份测量开始之前实际改变
+    槽位文件字节，真实测量读到差异（发布登记 before/after 与同步点读数逐字吻合
+    且不等）。反向证据（隔离副本上仅删除该分支的撤销调用后重跑本用例）：测试
+    完整结束，M2b5/M2b6 两条具名行为断言转红。
+    """
+    tc = RegressionTestCase(
+        "a1_m2_identity_mismatch_retract",
+        "M2 支2 not identity_ok：同步触发＋真实测量读到差异＋撤销调用反向证据",
+    )
+    try:
+        res = _m2_execute_round(2)
+        t1 = res.get("trigger") or {}
+        w = t1.get("witness") or {}
+        rd = (t1.get("readings") or {}).get("branch2_trigger") or {}
+        tc.assert_equal(t1.get("fired"), 1, "M2b1 同步触发恰一次")
+        tc.assert_true(t1.get("action_error") is None
+                       and w.get("co_name") == "_publish_delivery_candidate"
+                       and w.get("self_is_target") is True
+                       and w.get("source_line") == _M2_SYNC_SRC,
+                       f"M2b1b 触发落点三重核验成立（函数/实例/源行）：{w}")
+        tc.assert_true(rd.get("candidate_exists_at_trigger") is False
+                       and rd.get("bytes_changed") is True,
+                       "M2b2 触发时点在真实发布后、第二次测量前，且同步点实际改变槽位字节")
+        _pub = res.get("publication_marker") or {}
+        tc.assert_true(_pub.get("identity_matched") is False
+                       and _pub.get("sha256_before_publish") == rd.get("slot_sha_before")
+                       and _pub.get("sha256_after_publish") == rd.get("slot_sha_after")
+                       and _pub.get("sha256_before_publish") != _pub.get("sha256_after_publish"),
+                       "M2b3 真实测量读到差异（发布登记 before/after 与同步点读数逐字吻合且不等）")
+        tc.assert_equal(res.get("run_rc"), 1, "M2b4 未变异生产入口判失败（真实退出码 1）")
+        tc.assert_true("发布前后实物身份不符" in str(res.get("state_step_error") or ""),
+                       f"M2b4b 失败原因点名 not identity_ok 分支：{res.get('state_step_error')}")
+        tc.assert_true(res["slot"]["exists"] is False,
+                       "M2b5 撤销动作已执行：槽位不留无背书件（摘掉撤销调用即红）")
+        tc.assert_true(res["candidate"]["exists"] is True
+                       and res["candidate"]["sha256"] == rd.get("slot_sha_after"),
+                       "M2b6 件退回候选位且为同步点改动后字节（摘掉撤销调用即红）")
+        tc.assert_equal(res.get("registry_entries"), [], "M2b7 台账无新增交付登记")
+        tc.assert_true(res.get("delivery_published_in_state") is False,
+                       "M2b8 state 无 delivery_published（发布事实未随失败宣称）")
+        _node = (res.get("report") or {}).get("video_file_node") or {}
+        tc.assert_equal(_node.get("sha256"), rd.get("slot_sha_before"),
+                        "M2b9 真实报告与被测候选身份对应（报告 sha == 发布前 sha == 封存候选 sha）")
+        _rc_calls = [c for c in res.get("calls") or []
+                     if "generate_completion_report.py" in str(c.get("cmd", ""))]
+        # 报告日志缺失必须落成**具名失败**，不得 IndexError 截断后面的独立检查。
+        _rc0 = _rc_calls[0] if _rc_calls else {}
+        tc.assert_true(bool(_rc_calls)
+                       and _rc0.get("exit_code") == 0
+                       and _rc0.get("read_error") is None,
+                       f"M2b10 报告子进程真实退出码单独记录为 0（日志可读）："
+                       f"{[(c.get('exit_code'), c.get('read_error')) for c in _rc_calls]}")
+        _cl = res.get("cleanup") or []
+        tc.assert_true(bool(_cl) and all(c.get("ok") for c in _cl)
+                       and not (res.get("secondary_errors") or []),
+                       "M2b11 资源恢复逐项成功（跟踪/句柄/锁/全局/输出流），失败不吞、"
+                       f"finally 无次级错误：{[(c.get('step'), c.get('error')) for c in _cl]}"
+                       f" secondary={res.get('secondary_errors')}")
+        _hc = res.get("win_handle_close") or {}
+        tc.assert_true(_hc.get("absent") is True
+                       and bool(_hc.get("reason")),
+                       f"M2b12 本支不持真实文件句柄，读数如实记缺席而非伪称已关：{_hc}")
+        tc.assert_equal(res.get("globals_restored"),
+                        {k: True for k in ("ROOT", "OUTPUT_DIR", "DELIVERY_REGISTRY",
+                                           "LOG_DIR", "HTML_BASE", "TEMP_BASE")},
+                        "M2b13 六个模块全局逐位复原")
+        _ec = res.get("exit_codes") or {}
+        tc.assert_true(_ec.get("production_entry_run_rc") == 1
+                       and _ec.get("production_entry_system_exit") == "1"
+                       and _ec.get("report_subprocess") == [0]
+                       and _ec.get("outer_test_process") is None,
+                       f"M2b14 三层退出码分别记录（外层由驱动写，测试内占位 None）：{_ec}")
+        _st = res.get("streams") or {}
+        tc.assert_true((_st.get("stdout") or {}).get("exists") is True
+                       and ((_st.get("stdout") or {}).get("size_bytes") or 0) > 0
+                       and not (_st.get("stdout") or {}).get("mirror_errors")
+                       and not (_st.get("stderr") or {}).get("mirror_errors"),
+                       f"M2b15 测试内部输出实时落盘（流文件在位且非空、镜像无错）：{_st}")
+        _cmd = _rc0.get("cmd", "")
+        tc.assert_true(_rc0.get("cmd_truncated") is False
+                       and len(_cmd) == _rc0.get("cmd_len")
+                       and "--delivery-target" in _cmd
+                       and "--state-file" in _cmd
+                       and "--output-file" in _cmd,
+                       f"M2b16 报告子进程完整命令已保存（未截断，含 --delivery-target）："
+                       f"len={_rc0.get('cmd_len')}")
+        _evf = Path((res.get("evidence_file") or {}).get("path", ""))
+        tc.assert_true(_evf.is_file() and _m2_read_json_opt(_evf) is not None,
+                       f"M2b17 证据文件在位且可解析：{_evf}")
+        _tp = res.get("trace_post_state") or {}
+        _ck = res.get("ctypes_signature_post_state") or {}
+        tc.assert_true(_tp.get("restored_to_previous") is True
+                       and bool(_ck)
+                       and all(isinstance(v, dict)
+                               and v.get("argtypes_restored") and v.get("restype_restored")
+                               for v in _ck.values()),
+                       "M2b18 进程级后置状态实测：跟踪器复原为原对象、共享 ctypes 签名逐项复原："
+                       f"trace={_tp} ctypes={_ck}")
+        _pl = res.get("project_lock") or {}
+        tc.assert_true(_pl.get("released") is True
+                       and _pl.get("lock_file_exists_after") is False
+                       and _pl.get("heartbeat_thread_alive_after") is False
+                       and _pl.get("stop_event_set") is True
+                       and _pl.get("holder_after") is None,
+                       f"M2b19 项目锁实际后置状态：锁文件不在位、心跳线程已停、holder 读回为空：{_pl}")
+        tc.mark_passed()
+    except Exception as exc:
+        import traceback
+        tc.mark_failed("a1_m2_identity_mismatch_retract error: " + str(exc)
+                       + "\n" + traceback.format_exc())
+    return tc
+
+
+def test_preflight_project_identity_resolution() -> RegressionTestCase:
+    """用例160：F6 项目身份前置解析（唯一确定、歧义/缺声明拒绝、冲突单错早退）。
+
+    存在理由（§5 A2-F6）：旧 main() 在 --html 缺配置时硬编码回落 hotel_pw_enhance.json，
+    配置不存在时再回落 hotel-partition-wall——正确页面配错配置先铺开数十条内容错误，
+    真因被淹没。本用例以合成 config/html 夹具（数据无关、不依赖真实业务项目条数）锁定：
+      A 仅 --html：按 paths.html_project 反查 CONFIG_BASE 非备份配置须唯一命中
+        （备份 .bak.json 不参与）；唯一命中即采用并跑检查；
+      B 仅 --config：由 paths.html_project 派生 html；缺声明拒绝并点名；
+      C 显式两者匹配 → 正常跑检查；冲突 → 在任何 check_* 之前单条身份冲突 exit 4
+        （错误数 1、check_id=project_identity、不运行任何 check_*、audit 档不降 WARN）；
+      D 配置不存在（带/不带 --html）→ exit 4、单错、点名配置路径、不回落任何默认项目；
+      E 补态：无匹配 / 多候选（列出候选）/ config 缺 html_project（仅 config 与两者都给）
+        / 两者都不给 → 各单错拒绝、不跑 check_*。
+    """
+    tc = RegressionTestCase(
+        "preflight_project_identity_resolution",
+        "验证 preflight 项目身份前置解析：唯一命中/冲突早退/配置不存在不回落"
+    )
+    try:
+        import contextlib
+        import io
+        import json
+        import shutil
+        import tempfile
+        import preflight_check as pf
+        import _script_env
+
+        def _write(root, rel, payload):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            return p
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_base = tmp / "config"
+            html_base = tmp / "html"
+            log_dir = tmp / "logs"
+            tmp_base = tmp / "tmpbase"
+            html_base.mkdir()
+            tmp_base.mkdir()
+            _write(cfg_base, "acme.json", {"paths": {"html_project": "proj_a"}})
+            _write(cfg_base, "acme.bak.json", {"paths": {"html_project": "proj_a"}})
+            _write(cfg_base, "pipelines/proj_b.json", {"paths": {"html_project": "proj_b"}})
+            _write(cfg_base, "dup_root.json", {"paths": {"html_project": "dup"}})
+            _write(cfg_base, "pipelines/dup_pipe.json", {"paths": {"html_project": "dup"}})
+            _write(cfg_base, "nofield.json", {"video_duration": 10})
+            _write(cfg_base, "quality/rules.json", {"paths": {}})
+            for _name in ("proj_a", "proj_b", "dup"):
+                _d = html_base / _name
+                _d.mkdir(parents=True, exist_ok=True)
+                (_d / "index.html").write_text("<div id='root'></div>", encoding="utf-8")
+
+            check_names = [n for n in dir(pf)
+                           if n.startswith("check_") and callable(getattr(pf, n))]
+            calls = []
+
+            def _mk_stub(name):
+                def _stub(*a, **k):
+                    calls.append(name)
+                    return None
+                return _stub
+
+            saved = (pf.CONFIG_BASE, pf.HTML_BASE, pf.LOG_DIR, pf.ROOT,
+                     _script_env.TEMP_BASE, sys.argv)
+            saved_checks = {n: getattr(pf, n) for n in check_names}
+            try:
+                pf.CONFIG_BASE = cfg_base
+                pf.HTML_BASE = html_base
+                pf.LOG_DIR = log_dir
+                pf.ROOT = tmp
+                _script_env.TEMP_BASE = tmp_base
+                for _n in check_names:
+                    setattr(pf, _n, _mk_stub(_n))
+
+                def _run(argv):
+                    calls.clear()
+                    if tmp_base.exists():
+                        shutil.rmtree(tmp_base)
+                    tmp_base.mkdir(parents=True)
+                    buf = io.StringIO()
+                    sys.argv = ["preflight_check.py"] + argv
+                    with contextlib.redirect_stdout(buf):
+                        try:
+                            rc = pf.main()
+                        except SystemExit as e:
+                            rc = e.code if isinstance(e.code, int) else 1
+                    logs = sorted(tmp_base.rglob("preflight_*.json"))
+                    log = json.loads(logs[-1].read_text(encoding="utf-8")) if logs else None
+                    out = buf.getvalue().replace(str(tmp), "<TMP>").replace(tmp.name, "<TMP>")
+                    import re as _re160
+                    out = _re160.sub(r"_\d{8}_\d{6}", "_<TS>", out)
+                    return rc, out, log, list(calls)
+
+                def _errs(log):
+                    return [e for e in (log or {}).get("entries", [])
+                            if e.get("level") == "ERROR"]
+
+                # ── A 仅 --html：唯一命中（备份件不参与） ──
+                rc, out, log, called = _run(["--html", "proj_a"])
+                tc.assert_equal(rc, 0, f"A1 仅项目唯一命中应正常通过：rc={rc}\n{out[-300:]}")
+                tc.assert_true(called and "acme.json" in out and "proj_b" not in out,
+                               f"A2 采用唯一命中的 acme.json 并运行检查：calls={called[:3]} out={out[:200]}")
+                tc.assert_equal((log or {}).get("config"), "acme.json",
+                                f"A3 日志 config 必须是唯一命中件（备份不参与）："
+                                f"{(log or {}).get('config')!r}")
+                tc.assert_equal((log or {}).get("html_project"), "proj_a",
+                                f"A4 日志 html_project：{(log or {}).get('html_project')!r}")
+
+                # ── B 仅 --config：由 paths.html_project 派生 html ──
+                rc, out, log, called = _run(["--config", "acme.json"])
+                tc.assert_equal(rc, 0, f"B1 仅合法 config 应通过：rc={rc}")
+                tc.assert_equal((log or {}).get("html_project"), "proj_a",
+                                f"B2 html 由 config.paths.html_project 派生："
+                                f"{(log or {}).get('html_project')!r}")
+                rc, out, log, called = _run(["--config", "pipelines/proj_b.json"])
+                tc.assert_equal(rc, 0, f"B3 子目录 config 可解析：rc={rc}")
+                tc.assert_equal((log or {}).get("html_project"), "proj_b", "B4 子目录 cfg 派生 html")
+                tc.assert_true(called, "B5 正常路径确实运行了检查（非空跑）")
+
+                # ── C 显式匹配 / 显式冲突（audit 档不降 WARN） ──
+                rc, out, log, called = _run(["--html", "proj_a", "--config", "acme.json"])
+                tc.assert_equal(rc, 0, f"C1 显式匹配应通过：rc={rc}")
+                tc.assert_true(called, "C2 匹配路径运行检查")
+
+                for _lbl, _argv in (("C3 冲突", ["--html", "proj_a", "--config", "pipelines/proj_b.json"]),
+                                    ("C4 冲突 audit", ["--html", "proj_a",
+                                                       "--config", "pipelines/proj_b.json",
+                                                       "--mode", "audit"])):
+                    rc, out, log, called = _run(_argv)
+                    tc.assert_equal(rc, 4, f"{_lbl} 须 exit 4：rc={rc}")
+                    tc.assert_equal(called, [], f"{_lbl} 不得运行任何 check_*")
+                    tc.assert_equal(_errs(log) and len(_errs(log)), 1,
+                                    f"{_lbl} 错误数须恰 1：{len(_errs(log))}")
+                    tc.assert_equal(_errs(log)[0].get("check_id") if _errs(log) else None,
+                                    "project_identity", f"{_lbl} 唯一错误须为身份冲突")
+                    tc.assert_equal((log or {}).get("error_count"), 1,
+                                    f"{_lbl} 结构化日志 error_count=1")
+                    tc.assert_equal((log or {}).get("warning_count"), 0,
+                                    f"{_lbl} 身份冲突不降级为 WARN："
+                                    f"warning_count={(log or {}).get('warning_count')}")
+                    tc.assert_true("项目身份冲突" in out and "proj_a" in out
+                                   and "proj_b" in out and "project_identity" not in out,
+                                   f"{_lbl} 输出须点名冲突双方与原因：{out[:300]}")
+
+                # ── D 配置不存在（带/不带 --html） ──
+                for _lbl, _argv in (
+                        ("D1 配置不存在带项目", ["--html", "proj_a", "--config", "no_such.json"]),
+                        ("D2 配置不存在不带项目", ["--config", "no_such.json"])):
+                    rc, out, log, called = _run(_argv)
+                    tc.assert_equal(rc, 4, f"{_lbl} 须 exit 4：rc={rc}")
+                    tc.assert_equal(called, [], f"{_lbl} 不得回落运行任何 check_*")
+                    tc.assert_equal(len(_errs(log)), 1,
+                                    f"{_lbl} 错误数须恰 1：{len(_errs(log))}")
+                    tc.assert_true("no_such.json" in out and "Config file not found" in out,
+                                   f"{_lbl} 须点名缺失配置路径：{out[:300]}")
+                    tc.assert_true("hotel-partition-wall" not in out
+                                   and "hotel_pw_enhance" not in out,
+                                   f"{_lbl} 不得回落到任何业务默认项目：{out[:200]}")
+
+                # ── E 补态：无匹配 / 多候选 / 缺声明 / 都不给 ──
+                rc, out, log, called = _run(["--html", "ghost_proj"])
+                tc.assert_equal(rc, 4, f"E1 无匹配须拒绝：rc={rc}")
+                tc.assert_equal(called, [], "E1b 无匹配不运行检查")
+                tc.assert_equal(len(_errs(log)), 1, "E1c 无匹配单错")
+                tc.assert_true("--config" in out and "ghost_proj" in out,
+                               f"E1d 无匹配须提示传 --config 并点名项目：{out[:300]}")
+
+                rc, out, log, called = _run(["--html", "dup"])
+                tc.assert_equal(rc, 4, f"E2 多候选须拒绝（不得静默取首条）：rc={rc}")
+                tc.assert_equal(called, [], "E2b 多候选不运行检查")
+                tc.assert_equal(len(_errs(log)), 1, "E2c 多候选单错")
+                tc.assert_true("dup_root.json" in out and "dup_pipe.json" in out,
+                               f"E2d 多候选须列出全部候选：{out[:300]}")
+
+                rc, out, log, called = _run(["--config", "nofield.json"])
+                tc.assert_equal(rc, 4, f"E3 仅 config 缺 html_project 须拒绝：rc={rc}")
+                tc.assert_equal(called, [], "E3b 缺声明不运行检查")
+                tc.assert_equal(len(_errs(log)), 1, "E3c 缺声明单错")
+                tc.assert_true("paths.html_project" in out,
+                               f"E3d 缺声明须点名字段：{out[:300]}")
+
+                rc, out, log, called = _run(["--html", "proj_a", "--config", "nofield.json"])
+                tc.assert_equal(rc, 4, f"E4 config 缺声明且两者都给须拒绝：rc={rc}")
+                tc.assert_equal(called, [], "E4b 不放行")
+                tc.assert_equal(len(_errs(log)), 1, "E4c 单错")
+                tc.assert_true("paths.html_project" in out, f"E4d 点名字段：{out[:300]}")
+
+                rc, out, log, called = _run([])
+                tc.assert_equal(rc, 4, f"E5 两者都不给须拒绝：rc={rc}")
+                tc.assert_equal(called, [], "E5b 不运行检查")
+                tc.assert_equal(len(_errs(log)), 1, "E5c 单错")
+                tc.assert_true("hotel-partition-wall" not in out
+                               and "hotel_pw_enhance" not in out,
+                               f"E5d 不以任何业务默认项目兜底：{out[:200]}")
+                tc.mark_passed()
+            finally:
+                for _n, _f in saved_checks.items():
+                    setattr(pf, _n, _f)
+                (pf.CONFIG_BASE, pf.HTML_BASE, pf.LOG_DIR, pf.ROOT,
+                 _script_env.TEMP_BASE, sys.argv) = saved
+    except Exception as e:
+        import traceback
+        tc.mark_failed("preflight_project_identity_resolution error: " + str(e)
+                       + "\n" + traceback.format_exc())
+    return tc
+
+
+def test_r5_composition_size_four_state_adjudication() -> RegressionTestCase:
+    """用例161：R5 画布/帧尺寸取数归因与四态（四件取数/判定件＋两同链消费者）。
+
+    存在理由（§5 A2-R5）：尺寸读不到时旧实现静默回落 1920×1080/1080 基准并照常判 PASS
+    （且 0 宽在 Python/JS 两侧分叉）。本用例锁定：
+      A composition_size 六态归因（属性/body CSS/未声明/半声明/非法/读失败）与 confirmed 判定；
+      B content_vacuum_precheck.main：未确认 → UNTESTED(2) 点名、不按回落画布 PASS；
+        已测 FAIL 仍优先(1)；合法横/竖屏照常 0；
+      C --heads/--boundaries 未确认时状态/退出码落 UNTESTED 并带 viewport_source；
+      D instant_preview：manifest.composition_size 缺失/valid=false → UNTESTED(exit 3)，
+        合法通过(0)，既有 FAIL 仍优先(2)；layout_fullness_lines 不按回落画布输出正常读数；
+      E visual_boundary_check：probe_frame_height 失败入 untested → 无违规 UNTESTED(exit2)、
+        有违规仍 FAIL(exit1)；报告带 frame_height/frame_height_source；合法实测横竖屏路径不变；
+      F 同链相邻消费者：scene_overflow_probe / presence_check 未确认不产出可信几何读数；
+      G JS 侧 manifest 写 composition_size、回落日志不冒称 composition（源码契约）。
+    """
+    tc = RegressionTestCase(
+        "r5_composition_size_four_state_adjudication",
+        "验证 R5 尺寸取数六态归因、cvp/instant_preview/vbc 四态与同链消费者未测阻断"
+    )
+    try:
+        import contextlib
+        import io
+        import json
+        import os
+        import sys as _sys
+        import tempfile
+        from types import SimpleNamespace
+        from pathlib import Path as _Path
+        from PIL import Image
+        script_dir = _Path(__file__).parent
+        if str(script_dir) not in _sys.path:
+            _sys.path.insert(0, str(script_dir))
+        import _gate_status as gs
+        import _script_env  # noqa: F401
+        import content_vacuum_precheck as cvp
+        import visual_boundary_check as vbc
+        import presence_check as pc
+        import scene_overflow_probe as sop
+        import visual_boundary_check  # noqa: F401
+        ip = _safe_import_rebinding_module("instant_preview")
+
+        # ── A 六态归因与 confirmed ──
+        for _lbl, _html, _dims, _src_head in (
+                ("A1 属性竖屏", '<div data-width="1080" data-height="1920"></div>',
+                 (1080, 1920), "data-width/data-height"),
+                ("A2 属性横屏", '<div data-width="1920" data-height="1080"></div>',
+                 (1920, 1080), "data-width/data-height"),
+                ("A3 body CSS",
+                 '<body>z</body><style>body { width: 1080px; height: 1920px; }</style>',
+                 (1080, 1920), "body CSS")):
+            w_, h_, s_ = cvp.composition_size(_html)
+            tc.assert_equal((w_, h_), _dims, f"{_lbl} 合法声明取值：{(w_, h_)}")
+            tc.assert_true(s_.startswith(_src_head) and cvp.viewport_confirmed(s_),
+                           f"{_lbl} 归因且 confirmed：{s_}")
+        for _lbl, _html, _src_head in (
+                ("A4 未声明", '<div id="root"></div>', "未声明"),
+                ("A5 半声明仅宽", '<div data-width="1080"></div>', "半声明"),
+                ("A6 半声明仅高", '<div data-height="1920"></div>', "半声明"),
+                ("A7 半声明 body", '<style>body { width: 1080px; }</style>', "半声明"),
+                ("A8 零宽", '<div data-width="0" data-height="1920"></div>', "非法"),
+                ("A9 非数字", '<div data-width="abc" data-height="1920"></div>', "非法"),
+                ("A10 负数", '<div data-width="-1080" data-height="1920"></div>', "非法"),
+                ("A11 body 非法", '<style>body { width: 0px; height: 1920px; }</style>',
+                 "非法")):
+            w_, h_, s_ = cvp.composition_size(_html)
+            tc.assert_equal((w_, h_), cvp.FALLBACK_COMPOSITION_SIZE,
+                            f"{_lbl} 不可确认须回落默认尺寸：{(w_, h_)}")
+            tc.assert_true(s_.startswith(_src_head) and not cvp.viewport_confirmed(s_),
+                           f"{_lbl} 归因须区分且非确认：{s_}")
+            tc.assert_true("不可信" in cvp.format_viewport_note(w_, h_, s_),
+                           f"{_lbl} 读数行须点名不可信")
+        with tempfile.TemporaryDirectory() as td_rf:
+            _w, _h, _s = cvp.viewport_for(_Path(td_rf) / "nope.html")
+            tc.assert_equal((_w, _h), cvp.FALLBACK_COMPOSITION_SIZE, "A12 读失败回落默认")
+            tc.assert_true(_s.startswith("读失败") and not cvp.viewport_confirmed(_s),
+                           f"A12b 读失败须有归因且非确认：{_s}")
+
+        # ── B cvp.main 四态 ──
+        def _cvp_page(attrs):
+            return ('<div id="root" ' + attrs + ' data-duration="40">'
+                    '<div data-scene-id="s1"></div><div data-scene-id="s2"></div></div>'
+                    '<script>var T = { s1: 0.0, s2: 20.0 };</script>')
+
+        saved_cvp = (cvp.find_chrome, cvp.make_probe, cvp.probe_scene, cvp.BASE_DIR,
+                     cvp.read_driver_status, cvp.capture_jobs)
+        probe_state = {"status": gs.PASS}
+        with tempfile.TemporaryDirectory() as td_c:
+            tmpc = _Path(td_c)
+            cvp.find_chrome = lambda: _Path("chrome-stub")
+            cvp.make_probe = lambda src, work: (work / "probe.html", [])
+            cvp.read_driver_status = lambda *a, **k: cvp.DRIVER_OK
+            cvp.capture_jobs = lambda *a, **k: {"browser_launches": 1, "samples": len(a[2]), "session_mode": "stub"}
+            cvp.probe_scene = lambda chrome, probe, sid, s, d, work, verbose, size, pre_captured=None: {
+                "sid": sid, "status": probe_state["status"],
+                "early": 0.01 if probe_state["status"] == gs.FAIL else 0.4,
+                "late": 0.5, "ratio": 0.02 if probe_state["status"] == gs.FAIL else 0.8}
+            cvp.BASE_DIR = tmpc / "vacuum_work"
+            cvp.BASE_DIR.mkdir()
+            saved_argv = _sys.argv
+
+            def _run_cvp(name, attrs, status=gs.PASS):
+                hf = tmpc / f"{name}.html"
+                hf.write_text(_cvp_page(attrs), encoding="utf-8")
+                probe_state["status"] = status
+                _sys.argv = ["content_vacuum_precheck.py", str(hf), "--quiet"]
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    rc = cvp.main()
+                return rc, buf.getvalue().replace(str(tmpc), "<TMP>").replace(tmpc.name, "<TMP>")
+
+            try:
+                rc, out = _run_cvp("portrait", 'data-width="1080" data-height="1920"')
+                tc.assert_equal(rc, 0, f"B1 合法竖屏 rc=0：{rc}\n{out[-300:]}")
+                tc.assert_true("按画布实测 1080x1920" in out,
+                               f"B1b 合法竖屏视口归因：{out[:300]}")
+                rc, out = _run_cvp("landscape", 'data-width="1920" data-height="1080"')
+                tc.assert_equal(rc, 0, f"B2 合法横屏 rc=0：{rc}")
+                tc.assert_true("按画布实测 1920x1080" in out, f"B2b 合法横屏视口归因：{out[:300]}")
+                for _lbl, _n, _attrs, _kw in (
+                        ("B3 未声明", "missing", "", "未声明"),
+                        ("B4 半声明", "half", 'data-width="1080"', "半声明"),
+                        ("B5 零宽", "zero", 'data-width="0" data-height="1920"', "非法"),
+                        ("B6 负数", "neg", 'data-width="-1080" data-height="1920"', "非法")):
+                    rc, out = _run_cvp(_n, _attrs)
+                    tc.assert_equal(rc, 2, f"{_lbl} 未确认须 UNTESTED(2)：{rc}")
+                    tc.assert_true("UNTESTED" in out and "画布尺寸未确认" in out
+                                   and _kw in out,
+                                   f"{_lbl} 须点名未确认与来源：{out[-300:]}")
+                    tc.assert_true("PASS:" not in out, f"{_lbl} 不得按回落画布输出 PASS：{out[-200:]}")
+                rc, out = _run_cvp("fail_unconfirmed", "", status=gs.FAIL)
+                tc.assert_equal(rc, 1, f"B7 未确认但已测 FAIL 仍优先(1)：{rc}")
+                tc.assert_true("FAIL:" in out and "已测 FAIL 优先" in out,
+                               f"B7b FAIL 优先文案点名：{out[:300]}")
+                rc, out = _run_cvp("fail_confirmed", 'data-width="1080" data-height="1920"',
+                                   status=gs.FAIL)
+                tc.assert_equal(rc, 1, f"B8 合法尺寸 FAIL 仍 1：{rc}")
+            finally:
+                _sys.argv = saved_argv
+        (cvp.find_chrome, cvp.make_probe, cvp.probe_scene, cvp.BASE_DIR,
+         cvp.read_driver_status, cvp.capture_jobs) = saved_cvp
+
+        # ── C --heads / --boundaries 未确认落 UNTESTED 并带 viewport_source ──
+        def _cvp_t_page(attrs):
+            return ('<div id="root" ' + attrs + ' data-duration="40">'
+                    '<div data-scene-id="s1"></div></div>'
+                    '<script>var T = { s1: 0.0 };</script>')
+
+        saved_hb = (cvp.find_chrome, cvp.make_probe, cvp.probe_head,
+                    cvp.probe_boundary, cvp.BASE_DIR, cvp.read_driver_status,
+                    cvp.capture_jobs)
+        with tempfile.TemporaryDirectory() as td_h:
+            tmph = _Path(td_h)
+            cvp.find_chrome = lambda: _Path("chrome-stub")
+            cvp.make_probe = lambda src, work: (work / "probe.html", [])
+            cvp.read_driver_status = lambda *a, **k: cvp.DRIVER_OK
+            cvp.capture_jobs = lambda *a, **k: {"browser_launches": 1, "samples": len(a[2]), "session_mode": "stub"}
+            cvp.probe_head = lambda chrome, probe, sid, start, work, total, verbose, size, pre_captured=None: {
+                "sid": sid, "start": start, "frames": [(start, 0.3)],
+                "min_cov": 0.3, "min_t": start, "cov_at_mark": 0.3, "rise_t": 1.0}
+            cvp.probe_boundary = lambda chrome, probe, sid, start, work, total, verbose, size, pre_captured=None: {
+                "sid": sid, "start": start, "frames": [(start, 0.2)], "blanks": []}
+            cvp.BASE_DIR = tmph / "hb_work"
+            cvp.BASE_DIR.mkdir()
+            legal_h = tmph / "legal.html"
+            legal_h.write_text(_cvp_t_page('data-width="1080" data-height="1920"'),
+                               encoding="utf-8")
+            missing_h = tmph / "missing.html"
+            missing_h.write_text(_cvp_t_page(""), encoding="utf-8")
+            try:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cvp.run_heads(legal_h, True, True)
+                text_h = buf.getvalue().replace(str(tmph), "<TMP>").replace(tmph.name, "<TMP>")
+                objs = [json.loads(x[x.index("{"):]) for x in text_h.splitlines()
+                        if x.strip().startswith("{")]
+                tc.assert_equal(rc, 0, f"C1 合法尺寸 --heads rc=0：{rc}")
+                tc.assert_true(objs and objs[-1].get("status") == "OBSERVED"
+                               and objs[-1].get("viewport_source") == cvp.SRC_ATTR,
+                               f"C1b 合法尺寸 --heads JSON 带 viewport_source：{objs[-1:]}")
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cvp.run_heads(missing_h, True, True)
+                text_h = buf.getvalue().replace(str(tmph), "<TMP>").replace(tmph.name, "<TMP>")
+                objs = [json.loads(x[x.index("{"):]) for x in text_h.splitlines()
+                        if x.strip().startswith("{")]
+                tc.assert_equal(rc, 2, f"C2 未确认 --heads rc=2：{rc}")
+                tc.assert_true(objs and objs[-1].get("status") == "UNTESTED"
+                               and str(objs[-1].get("viewport_source", "")).startswith("未声明"),
+                               f"C2b 未确认 --heads JSON status=UNTESTED 且带 viewport_source：{objs[-1:]}")
+                tc.assert_true("OBSERVED" not in text_h.replace('"status": "UNTESTED"', ""),
+                               f"C2c 未确认不得写 OBSERVED：{text_h[:300]}")
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cvp.run_boundaries(legal_h, True)
+                tc.assert_equal(rc, 0, f"C3 合法尺寸 --boundaries rc=0：{rc}")
+                rc_out = buf.getvalue().replace(str(tmph), "<TMP>").replace(tmph.name, "<TMP>")
+                tc.assert_true("OBSERVED" in rc_out, f"C3b 合法边界按观测面输出：{rc_out[:200]}")
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cvp.run_boundaries(missing_h, True)
+                rc_out = buf.getvalue().replace(str(tmph), "<TMP>").replace(tmph.name, "<TMP>")
+                tc.assert_equal(rc, 2, f"C4 未确认 --boundaries rc=2：{rc}")
+                tc.assert_true("UNTESTED" in rc_out and "画布尺寸未确认" in rc_out
+                               and "未声明" in rc_out and "OBSERVED" not in rc_out,
+                               f"C4b 未确认边界落 UNTESTED 并点名来源：{rc_out[:300]}")
+            finally:
+                (cvp.find_chrome, cvp.make_probe, cvp.probe_head,
+                 cvp.probe_boundary, cvp.BASE_DIR, cvp.read_driver_status,
+                 cvp.capture_jobs) = saved_hb
+
+        # ── D instant_preview 尺寸门与 FAIL 优先 ──
+        tc.assert_true(ip.composition_size_confirmed(
+            {"width": 1080, "height": 1920, "source": cvp.SRC_ATTR, "valid": True}),
+            "D0 合法 composition_size 判已确认")
+        for _bad in (None, {}, {"width": 1080, "height": 1920, "valid": False},
+                     {"width": 0, "height": 1920, "valid": True}):
+            tc.assert_true(not ip.composition_size_confirmed(_bad),
+                           f"D0b 非确认尺寸不得判 confirmed：{_bad}")
+        _sec = {"nodes": [{"key": "s1", "canvas": {"w": 1920, "h": 1080},
+                           "readings": [{"at": 1, "ink": {"x": 0, "y": 0, "w": 1920, "h": 602}}]}]}
+        tc.assert_true("填充率中位" in "\n".join(ip.layout_fullness_lines(_sec)),
+                       "D0c 合法尺寸描述面正常输出")
+        _unconf = "\n".join(ip.layout_fullness_lines(_sec, None))
+        tc.assert_true("UNTESTED" in _unconf and "填充率中位" not in _unconf,
+                       f"D0d 未确认尺寸不得按回落画布输出正常读数：{_unconf}")
+
+        FIT_OK_R5 = {"time_src": "S-block", "has_timeline": True, "timeline_duration": 40.0,
+                     "samples": 9, "measured_nodes": 1,
+                     "nodes": [{"key": "k", "cpl": 8.0, "capacity": 12.0, "lines": 3,
+                                "chars": 24, "font_px": 22.0, "box_w": 264, "at": 12.0}]}
+        FIT_BAD_R5 = {"time_src": "S-block", "has_timeline": True, "timeline_duration": 40.0,
+                      "samples": 16, "measured_nodes": 1,
+                      "nodes": [{"key": "塌陷", "cpl": 1.5, "capacity": 2.0, "lines": 4,
+                                 "chars": 6, "font_px": 22.0, "box_w": 44, "at": 12.0}]}
+        BAR_OK_R5 = {"time_src": "S-block", "samples": 9, "measured_nodes": 1,
+                     "nodes": [{"key": "s1:#chart:bar-group", "overflow_px": -12.0,
+                                "content_top": 900.0, "union_top": 912.0,
+                                "box_h": 240, "at": 12.0}]}
+        BAR_FAIL_R5 = {"time_src": "S-block", "samples": 13, "measured_nodes": 2,
+                       "nodes": [{"key": "s3:#bars:bar-group", "overflow_px": 38.2,
+                                  "content_top": 1500.0, "union_top": 1461.8,
+                                  "box_h": 380, "at": 5.5}]}
+        SIZE_OK_R5 = {"width": 1080, "height": 1920,
+                      "source": cvp.SRC_ATTR, "valid": True}
+        SIZE_BAD_R5 = {"width": 1920, "height": 1080,
+                       "source": cvp.SRC_MISSING, "valid": False}
+        _SCENES_R5 = [{"sceneId": 1, "frame": "start", "time": 3.0,
+                       "file": "scene_1_start.png"}]
+
+        def _mf(size=SIZE_OK_R5, fit=FIT_OK_R5, bar=BAR_OK_R5, include_size=True,
+                driver=None, missing=None):
+            m = {"scenes": _SCENES_R5, "text_fit": fit, "bar_overflow": bar,
+                 "timeline_driver": (driver if driver is not None
+                                     else {"status": "ok", "via": "tl"}),
+                 "missing_assets": (missing if missing is not None else [])}
+            if include_size:
+                m["composition_size"] = size
+            return m
+
+        def _drive_ip(manifest_obj, fit_payload, bar_payload):
+            with tempfile.TemporaryDirectory() as td_ip:
+                tmpip = _Path(td_ip)
+                hd = tmpip / "proj"
+                hd.mkdir()
+                hp = hd / "index.html"
+                hp.write_text('<div id="root" data-width="1080" data-height="1920" '
+                              'data-duration="40"><div data-scene-id="s1">x</div></div>'
+                              '<script>var T = { s1: 3.0 };</script>', encoding="utf-8")
+                cfp = tmpip / "cfg.json"
+                cfp.write_text(json.dumps({
+                    "cover_duration": 0, "video_duration": 40,
+                    "scenes": [{"scene_id": "s1", "start": 0.0, "end": 40.0}],
+                    "paths": {"temp_subdir": "r5_preview"}}, ensure_ascii=False),
+                    encoding="utf-8")
+                (tmpip / "程序文件" / "脚本").mkdir(parents=True)
+                (tmpip / "程序文件" / "脚本" / "preview_capture.js").write_text(
+                    "// stub", encoding="utf-8")
+
+                def _rf(payload, name):
+                    p = tmpip / name
+                    p.write_text(json.dumps(payload, ensure_ascii=False),
+                                 encoding="utf-8")
+                    return p
+
+                argv_extra = [
+                    "--text-fit-rules=" + str(_rf(fit_payload, "fit.json")),
+                    "--bar-overflow-rules=" + str(_rf(bar_payload, "bar.json")),
+                    "--cue-reveal-rules=" + str(_rf({"cue_reveal_sync": {
+                        "pre_seconds": 0.15, "post_seconds": 0.35,
+                        "visible_opacity_min": 0.05}}, "cue.json"))]
+
+                def fake_run(cmd, *a, **k):
+                    cd = _Path(cmd[4])
+                    cd.mkdir(parents=True, exist_ok=True)
+                    for e in manifest_obj.get("scenes", []):
+                        Image.new("RGB", (40, 40), (0, 0, 0)).save(cd / e["file"])
+                    (cd / "capture_manifest.json").write_text(
+                        json.dumps(manifest_obj, ensure_ascii=False), encoding="utf-8")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                saved = (ip.ROOT, ip.PREVIEW_TEMP, ip.QUALITY_DIR,
+                         ip.subprocess.run, _sys.argv)
+                buf, ebuf = io.StringIO(), io.StringIO()
+                try:
+                    ip.ROOT = tmpip
+                    ip.PREVIEW_TEMP = tmpip / "chrome_preview"
+                    ip.QUALITY_DIR = tmpip / "quality"
+                    ip.subprocess.run = fake_run
+                    _sys.argv = ["instant_preview.py", "--html", str(hp),
+                                 "--config", str(cfp), "--chrome", _sys.executable] + argv_extra
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(ebuf):
+                        rc = ip.main()
+                finally:
+                    (ip.ROOT, ip.PREVIEW_TEMP, ip.QUALITY_DIR,
+                     ip.subprocess.run, _sys.argv) = saved
+                rp = tmpip / "过程产物" / "临时产物" / "r5_preview" / "preview_report.txt"
+                rep = rp.read_text(encoding="utf-8") if rp.exists() else ""
+                combined = (buf.getvalue() + ebuf.getvalue()).replace(str(tmpip), "<TMP>").replace(tmpip.name, "<TMP>")
+                return rc, combined, rep.replace(str(tmpip), "<TMP>").replace(tmpip.name, "<TMP>")
+
+        rc, out, rep = _drive_ip(_mf(),
+                                 {"text_fit": {"min_chars_per_line": 6, "min_lines": 2,
+                                               "min_chars": 6}},
+                                 {"bar_overflow": {"tolerance_px": 2}})
+        tc.assert_equal(rc, 0, f"D1 合法尺寸预览 rc=0：{rc}\n{out[-400:]}")
+        tc.assert_true("[COMPOSITION-SIZE] PASS" in out and "画布尺寸已确认" in rep,
+                       f"D1b 合法尺寸报告/输出带确认读数：\n{out[-250:]}\n{rep[-250:]}")
+
+        rc, out, rep = _drive_ip(_mf(include_size=False),
+                                 {"text_fit": {"min_chars_per_line": 6, "min_lines": 2,
+                                               "min_chars": 6}},
+                                 {"bar_overflow": {"tolerance_px": 2}})
+        tc.assert_equal(rc, 3, f"D2 manifest 缺 composition_size 须 exit 3：{rc}\n{out[-400:]}")
+        tc.assert_true("[COMPOSITION-SIZE] UNTESTED" in out and "画布尺寸未确认" in out,
+                       f"D2b 缺尺寸须点名 UNTESTED：\n{out[-300:]}")
+        tc.assert_true("[UNTESTED] 画布尺寸未确认" in rep,
+                       f"D2c 报告面同步点名未测：\n{rep[-300:]}")
+
+        rc, out, rep = _drive_ip(_mf(size=SIZE_BAD_R5),
+                                 {"text_fit": {"min_chars_per_line": 6, "min_lines": 2,
+                                               "min_chars": 6}},
+                                 {"bar_overflow": {"tolerance_px": 2}})
+        tc.assert_equal(rc, 3, f"D3 valid=false 须 exit 3：{rc}")
+        tc.assert_true("未声明" in out and "UNTESTED" in out,
+                       f"D3b valid=false 须点名来源：\n{out[-300:]}")
+
+        rc, out, rep = _drive_ip(_mf(size=SIZE_BAD_R5, fit=FIT_BAD_R5),
+                                 {"text_fit": {"min_chars_per_line": 6, "min_lines": 2,
+                                               "min_chars": 6}},
+                                 {"bar_overflow": {"tolerance_px": 2}})
+        tc.assert_equal(rc, 2, f"D4 尺寸未确认但 text_fit FAIL 仍 exit 2（FAIL 优先）：{rc}")
+        tc.assert_true("塌成竖排" in out, f"D4b FAIL 正文点名：\n{out[-300:]}")
+
+        rc, out, rep = _drive_ip(_mf(size=SIZE_BAD_R5, bar=BAR_FAIL_R5),
+                                 {"text_fit": {"min_chars_per_line": 6, "min_lines": 2,
+                                               "min_chars": 6}},
+                                 {"bar_overflow": {"tolerance_px": 2}})
+        tc.assert_equal(rc, 2, f"D5 尺寸未确认但 bar_overflow FAIL 仍 exit 2：{rc}")
+        tc.assert_true("探出容器顶" in out, f"D5b FAIL 正文点名：\n{out[-300:]}")
+
+        # ── E visual_boundary_check：探针失败入 untested 与合法实测对照 ──
+        def _make_png(path, size, band=None):
+            img = Image.new("RGB", size, (0, 0, 0))
+            if band is not None:
+                px = img.load()
+                for y in range(band[0], band[1]):
+                    for x in range(20, size[0] - 20):
+                        px[x, y] = (255, 255, 255)
+            img.save(path)
+
+        def _run_vbc(frame_size, band=None, fail_probe=False):
+            with tempfile.TemporaryDirectory() as td_v:
+                tmpv = _Path(td_v)
+                dummy = tmpv / "dummy.mp4"
+                dummy.write_bytes(b"\x00" * 16)
+                report = tmpv / "vbc_report.json"
+
+                def _ex(video_path, timestamp, output_path, ffmpeg_exe="ffmpeg"):
+                    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+                    _make_png(output_path, frame_size, band)
+                    return True
+
+                saved_v = (vbc.find_ffmpeg, vbc.probe_frame_height, vbc.extract_frame, _sys.argv)
+                buf = io.StringIO()
+                try:
+                    vbc.find_ffmpeg = lambda: "ffmpeg-stub"
+                    vbc.extract_frame = _ex
+                    if fail_probe:
+                        vbc.probe_frame_height = lambda *a, **k: None
+                    _sys.argv = ["visual_boundary_check.py", "--video", str(dummy),
+                                 "--scenes-json", json.dumps([{"id": "s1", "start": 0, "end": 10}]),
+                                 "--report-out", str(report)]
+                    with contextlib.redirect_stdout(buf):
+                        try:
+                            rc = vbc.main()
+                        except SystemExit as e:
+                            rc = e.code if isinstance(e.code, int) else 1
+                finally:
+                    (vbc.find_ffmpeg, vbc.probe_frame_height, vbc.extract_frame, _sys.argv) = saved_v
+                rep = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
+                return rc, buf.getvalue().replace(str(tmpv), "<TMP>").replace(tmpv.name, "<TMP>"), rep
+
+        rc, out, rep = _run_vbc((1920, 1080), fail_probe=True)
+        tc.assert_equal(rc, 2, f"E1 探针失败无违规须 UNTESTED exit 2：{rc}\n{out[-300:]}")
+        tc.assert_equal(rep.get("verdict"), gs.UNTESTED,
+                        f"E1b 探针失败 verdict=UNTESTED：{rep.get('verdict')}")
+        tc.assert_true(rep.get("frame_height") == 1080
+                       and rep.get("frame_height_source") == "unmeasured",
+                       f"E1c 报告带 frame_height 与未测来源：{rep.get('frame_height')}"
+                       f"/{rep.get('frame_height_source')}")
+        tc.assert_true(any(u.get("check") == "frame_height" for u in rep.get("untested", [])),
+                       f"E1d 探针失败入 untested：{rep.get('untested')}")
+        tc.assert_true("实测失败" in out, f"E1e 保留告警文案：{out[:300]}")
+
+        rc, out, rep = _run_vbc((1080, 1920))
+        tc.assert_equal(rc, 0, f"E2 合法竖屏实测路径不变 rc=0：{rc}\n{out[-300:]}")
+        tc.assert_true(rep.get("verdict") == gs.PASS and rep.get("safety_line") == 1529,
+                       f"E2b 竖屏安全线 1529：{rep.get('safety_line')}")
+        tc.assert_true(rep.get("frame_height") == 1920
+                       and rep.get("frame_height_source") == "measured",
+                       f"E2c 竖屏实测来源：{rep.get('frame_height')}/{rep.get('frame_height_source')}")
+
+        rc, out, rep = _run_vbc((1920, 1080))
+        tc.assert_equal(rc, 0, f"E3 合法横屏实测路径不变 rc=0：{rc}")
+        tc.assert_true(rep.get("verdict") == gs.PASS and rep.get("safety_line") == 860,
+                       f"E3b 横屏安全线 860：{rep.get('safety_line')}")
+        tc.assert_true(rep.get("frame_height") == 1080
+                       and rep.get("frame_height_source") == "measured",
+                       f"E3c 横屏实测来源：{rep.get('frame_height')}/{rep.get('frame_height_source')}")
+
+        rc, out, rep = _run_vbc((1920, 1080), band=(900, 930))
+        tc.assert_equal(rc, 1, f"E4 实测违规即便尺寸实测仍 FAIL exit 1：{rc}")
+        tc.assert_equal(rep.get("verdict"), gs.FAIL, f"E4b verdict=FAIL：{rep.get('verdict')}")
+        tc.assert_equal(rep.get("frame_height_source"), "measured", "E4c 违规轮仍带实测来源")
+
+        rc, out, rep = _run_vbc((1920, 1080), band=(900, 930), fail_probe=True)
+        tc.assert_equal(rc, 1, f"E5 探针失败但有违规仍 FAIL exit 1（FAIL 优先）：{rc}")
+        tc.assert_equal(rep.get("verdict"), gs.FAIL, f"E5b verdict=FAIL 不被未测覆盖：{rep.get('verdict')}")
+
+        # ── F 同链相邻消费者：未确认不得产出可信几何读数 ──
+        with tempfile.TemporaryDirectory() as td_adj:
+            tmpa = _Path(td_adj)
+            unconf = tmpa / "unconf.html"
+            unconf.write_text(
+                '<html><body><div id="root" data-duration="20">'
+                '<div data-scene-id="s1"></div></div>'
+                '<script>var T = { s1: 0.0 };</script></body></html>', encoding="utf-8")
+            saved_p_rows = pc.probe_rows
+            row_calls = []
+            try:
+                pc.probe_rows = lambda *a, **k: (row_calls.append(1), [])[1]
+                r_pc = pc.measure(unconf, work=tmpa)
+            finally:
+                pc.probe_rows = saved_p_rows
+            tc.assert_true(not row_calls,
+                           f"F0 未确认不得调用探针（实调 {len(row_calls)} 次）")
+            tc.assert_equal(r_pc.get("status"), gs.UNTESTED,
+                            f"F1 presence_check 未确认须 UNTESTED：{r_pc.get('status')}")
+            tc.assert_true("viewport-unconfirmed" in " ".join(r_pc.get("untested", [])),
+                           f"F1b presence_check 归因点名未确认：{r_pc.get('untested')}")
+
+            saved_sop_chrome = cvp.find_chrome
+            saved_sop_dump = sop._dump_dom
+            raised = ""
+
+            def _boom_dump(*a, **k):
+                raise RuntimeError("未确认视口不得调用探针")
+            try:
+                cvp.find_chrome = lambda: _Path("chrome-stub")
+                sop._dump_dom = _boom_dump
+                try:
+                    sop.measure(unconf)
+                except RuntimeError as e:
+                    raised = str(e)
+            finally:
+                cvp.find_chrome = saved_sop_chrome
+                sop._dump_dom = saved_sop_dump
+            tc.assert_true("画布尺寸未确认" in raised,
+                           f"F2 scene_overflow_probe 未确认须拒出几何读数：{raised!r}")
+
+        # ── G JS 契约：manifest 写 composition_size、日志不把回落冒称 composition ──
+        js_src = (script_dir / "preview_capture.js").read_text(encoding="utf-8")
+        tc.assert_true("composition_size: compositionSize" in js_src,
+                       "G1 manifest 须写入 composition_size 字段")
+        tc.assert_true("compositionSize.valid" in js_src and "回落 " in js_src,
+                       "G2 日志须按 valid 区分回落来源（不得冒称 composition）")
+        tc.assert_true("valid: false" in js_src and "valid: true" in js_src,
+                       "G3 JS 侧声明 valid 布尔（只取数声明，不自行判 PASS）")
+        tc.mark_passed()
+    except Exception as e:
+        import traceback
+        tc.mark_failed("r5_composition_size_four_state_adjudication error: " + str(e)
+                       + "\n" + traceback.format_exc())
+    return tc
+
+
+def test_timeline_driver_and_missing_asset_gate() -> RegressionTestCase:
+    """用例162：时间轴不可驱动／引用素材无法定位的未确认门控（2026-12-18 A2 修复批）。
+
+    存在理由（§5 验收 3，E4 真 Chrome 实测真绿）：`content_vacuum_precheck` 在无 tl／
+    单条 `window.__timelines` 时探针静默不 seek（两帧逐字节相同）仍 rc=0 PASS；引用素材
+    缺失只打警告仍 rc=0 PASS；真实 `preview_capture`→`instant_preview` 链在 GSAP 未加载、
+    仅初始帧时也 rc=0 PASS。违反 §5 动作 5（未确认不得以退出 0 记 passed；已测 FAIL 优先）。
+
+    本用例锁定：
+      A cvp 驱动状态回传（注入脚本写 DOM 属性；--dump-dom 读回；三态 ok/no_driver/seek_error）
+      B cvp.main：驱动非 ok → UNTESTED(2) 点名；缺素材无 FAIL → UNTESTED(2) 点名；
+        缺素材+已测 FAIL → 保留 1 并注明因尺寸/素材未确认不降级；合法照常 0
+      C cvp --heads/--boundaries：驱动非 ok 或缺素材 → UNTESTED(2)（--heads JSON
+        status=UNTESTED+reason），合法不误判
+      D instant_preview：manifest.timeline_driver 非 ok/缺失、missing_assets 非空/缺失 →
+        UNTESTED(exit 3) 点名；已测 FAIL（安全区/text_fit/bar_overflow）仍 exit 2 优先；
+        layout_fullness 未确认不出正常读数；composition_size 既有门控保留
+      E JS 暴露与行为：preview_capture.js 写 manifest.timeline_driver/missing_assets；
+        scanReferencedAssets 与 readTimelineDriver 在 node 下三态/缺失清单行为正确
+    """
+    tc = RegressionTestCase(
+        "timeline_driver_and_missing_asset_gate",
+        "验证时间轴不可驱动与引用素材无法定位在 cvp/heads/boundaries/instant_preview 落 UNTESTED 且 FAIL 优先"
+    )
+    try:
+        import contextlib
+        import inspect
+        import io
+        import json
+        import shutil
+        import subprocess as _sp
+        import sys as _sys
+        import tempfile
+        from types import SimpleNamespace
+        from pathlib import Path as _Path
+        from PIL import Image
+        script_dir = _Path(__file__).parent
+        if str(script_dir) not in _sys.path:
+            _sys.path.insert(0, str(script_dir))
+        import _gate_status as gs
+        import content_vacuum_precheck as cvp
+        import _script_env  # noqa: F401
+        ip = _safe_import_rebinding_module("instant_preview")
+
+        # ── A 驱动状态回传与读回 ──
+        with tempfile.TemporaryDirectory() as td_a:
+            proj = _Path(td_a) / "p"
+            proj.mkdir()
+            (proj / "index.html").write_text(
+                '<html><body><div id="root"></div></body></html>', encoding="utf-8")
+            work = _Path(td_a) / "w"
+            work.mkdir()
+            probe, _miss = cvp.make_probe(proj / "index.html", work)
+            body = probe.read_text(encoding="utf-8")
+            tc.assert_true(
+                "setAttribute('data-cvp-driver', driverState)" in body
+                and "driverState = 'ok'" in body
+                and "driverState = 'no_driver'" in body
+                and "driverState = 'seek_error'" in body,
+                "A1 注入脚本须回传三态驱动状态到 DOM 属性（缺一态即少一档归因）")
+
+        saved_sp = cvp.subprocess
+        _cmds = []
+
+        class _FakeSp:
+            TimeoutExpired = _sp.TimeoutExpired
+
+            def __init__(self, stdout="", timeout=False, stderr=""):
+                self.stdout, self.timeout, self.stderr = stdout, timeout, stderr
+
+            def run(self, cmd, **kw):
+                _cmds.append(list(cmd))
+                if self.timeout:
+                    raise _sp.TimeoutExpired(cmd, 180)
+                return SimpleNamespace(returncode=0, stdout=self.stdout, stderr=self.stderr)
+
+        try:
+            with tempfile.TemporaryDirectory() as td_a2:
+                tpa = _Path(td_a2)
+                pr = tpa / "probe.html"
+                pr.write_text("x", encoding="utf-8")
+                wk = tpa / "w"
+                wk.mkdir()
+                for _lbl, _st in (("A2", "ok"), ("A2b", "no_driver"), ("A2c", "seek_error")):
+                    cvp.subprocess = _FakeSp(
+                        stdout=f'<html data-cvp-driver="{_st}"><body></body></html>')
+                    got = cvp.read_driver_status(_Path("chrome-stub"), pr, wk, (1080, 1920))
+                    tc.assert_equal(got, _st, f"{_lbl} 读回驱动状态 {got!r}≠{_st!r}")
+                cmd_i = _cmds[-1] if _cmds else []
+                tc.assert_true("--dump-dom" in cmd_i
+                               and "--window-size=1080,1920" in cmd_i,
+                               "A3 读回须走 --dump-dom 且按传入 size 开窗："
+                               f"dump={'--dump-dom' in cmd_i} "
+                               f"size={'--window-size=1080,1920' in cmd_i}")
+                cvp.subprocess = _FakeSp(stdout="<html><body>no attr</body></html>")
+                err_a4 = ""
+                try:
+                    cvp.read_driver_status(_Path("chrome-stub"), pr, wk, (1080, 1920))
+                except RuntimeError as e:
+                    err_a4 = str(e)
+                tc.assert_true("未回传" in err_a4,
+                               f"A4 DOM 缺回传属性须 raise，不得静默当 ok：{err_a4!r}")
+                cvp.subprocess = _FakeSp(timeout=True)
+                err_a4b = ""
+                try:
+                    cvp.read_driver_status(_Path("chrome-stub"), pr, wk, (1080, 1920))
+                except RuntimeError as e:
+                    err_a4b = str(e)
+                tc.assert_true("超时" in err_a4b,
+                               f"A4b 取数超时须转 RuntimeError 点名：{err_a4b!r}")
+        finally:
+            cvp.subprocess = saved_sp
+
+        # ── B cvp.main 驱动/素材门控与 FAIL 优先 ──
+        _CVP_HTML = ('<div id="root" data-width="1080" data-height="1920" data-duration="40">'
+                     '<div data-scene-id="s1"></div></div>'
+                     '<script>var T = { s1: 0.0 };</script>')
+        saved_cvp = (cvp.find_chrome, cvp.make_probe, cvp.probe_scene,
+                     cvp.read_driver_status, cvp.BASE_DIR, cvp.capture_jobs)
+        try:
+            with tempfile.TemporaryDirectory() as td_b:
+                tmpb = _Path(td_b)
+                cvp.BASE_DIR = tmpb / "work"
+                cvp.BASE_DIR.mkdir()
+                cvp.find_chrome = lambda: _Path("chrome-stub")
+                cvp.capture_jobs = lambda *a, **k: {"browser_launches": 1, "samples": len(a[2]), "session_mode": "stub"}
+                _st_b = {"driver": cvp.DRIVER_OK, "missing": [], "probe": gs.PASS,
+                         "calls": 0}
+
+                def _mp_b(src, work):
+                    p = work / "probe.html"
+                    p.write_text("x", encoding="utf-8")
+                    return p, list(_st_b["missing"])
+
+                def _probe_b(chrome, probe, sid, s, d, work, verbose, size, pre_captured=None):
+                    _st_b["calls"] += 1
+                    st = _st_b["probe"]
+                    return {"sid": sid, "status": st,
+                            "early": 0.01 if st == gs.FAIL else 0.4, "late": 0.5,
+                            "ratio": 0.02 if st == gs.FAIL else 0.8}
+
+                cvp.make_probe = _mp_b
+                cvp.probe_scene = _probe_b
+                cvp.read_driver_status = lambda *a, **k: _st_b["driver"]
+                saved_argv = _sys.argv
+
+                def _run_main(name, driver, missing, probe_status):
+                    hf = tmpb / f"{name}.html"
+                    hf.write_text(_CVP_HTML, encoding="utf-8")
+                    _st_b.update(driver=driver, missing=missing, probe=probe_status, calls=0)
+                    buf = io.StringIO()
+                    _sys.argv = ["content_vacuum_precheck.py", str(hf), "--quiet"]
+                    try:
+                        with contextlib.redirect_stdout(buf), \
+                                contextlib.redirect_stderr(buf):
+                            rc = cvp.main()
+                    finally:
+                        _sys.argv = saved_argv
+                    out = (buf.getvalue().replace(str(tmpb), "<TMP>")
+                           .replace(tmpb.name, "<TMP>"))
+                    return rc, out, _st_b["calls"]
+
+                try:
+                    rc, out, calls = _run_main("b1", cvp.DRIVER_OK, [], gs.PASS)
+                    tc.assert_equal(rc, 0, f"B1 合法驱动+素材在位照常 0：{rc}\n{out[-300:]}")
+                    rc, out, calls = _run_main("b2", cvp.DRIVER_NO_DRIVER, [], gs.PASS)
+                    tc.assert_equal(rc, 2, f"B2 无驱动须 UNTESTED(2)：{rc}\n{out[-300:]}")
+                    tc.assert_true("UNTESTED" in out and "no_driver" in out
+                                   and "PASS:" not in out,
+                                   f"B2b 无驱动须点名且不得 PASS：{out[-300:]}")
+                    tc.assert_equal(calls, 0, "B2c 驱动未确认不得进入逐场采样（无有效读数）")
+                    rc, out, calls = _run_main("b3", cvp.DRIVER_SEEK_ERROR, [], gs.PASS)
+                    tc.assert_equal(rc, 2, f"B3 seek 失败须 UNTESTED(2)：{rc}\n{out[-300:]}")
+                    tc.assert_true("UNTESTED" in out and "seek_error" in out,
+                                   f"B3b seek_error 须点名归因：{out[-300:]}")
+                    rc, out, calls = _run_main("b4", cvp.DRIVER_OK,
+                                               ["assets/missing.png"], gs.PASS)
+                    tc.assert_equal(rc, 2, f"B4 缺素材无 FAIL 须 UNTESTED(2)：{rc}\n{out[-300:]}")
+                    tc.assert_true("UNTESTED" in out and "assets/missing.png" in out
+                                   and "PASS:" not in out,
+                                   f"B4b 缺素材须点名且不得 PASS：{out[-300:]}")
+                    rc, out, calls = _run_main("b5", cvp.DRIVER_OK,
+                                               ["assets/missing.png"], gs.FAIL)
+                    tc.assert_equal(rc, 1, f"B5 缺素材+已测 FAIL 仍保留 1：{rc}\n{out[-300:]}")
+                    tc.assert_true("FAIL:" in out and "已测 FAIL 优先" in out
+                                   and "不因尺寸/素材未确认降级" in out,
+                                   f"B5b FAIL 优先须注明不因素材未确认降级：{out[-300:]}")
+                finally:
+                    _sys.argv = saved_argv
+        finally:
+            (cvp.find_chrome, cvp.make_probe, cvp.probe_scene,
+             cvp.read_driver_status, cvp.BASE_DIR, cvp.capture_jobs) = saved_cvp
+
+        # ── C --heads / --boundaries 门控 ──
+        _T_HTML = ('<div id="root" data-width="1080" data-height="1920" data-duration="40">'
+                   '<div data-scene-id="s1"></div></div>'
+                   '<script>var T = { s1: 0.0 };</script>')
+        saved_hb = (cvp.find_chrome, cvp.make_probe, cvp.probe_head,
+                    cvp.probe_boundary, cvp.read_driver_status, cvp.BASE_DIR,
+                    cvp.capture_jobs)
+        try:
+            with tempfile.TemporaryDirectory() as td_c:
+                tmpc = _Path(td_c)
+                cvp.BASE_DIR = tmpc / "work"
+                cvp.BASE_DIR.mkdir()
+                cvp.find_chrome = lambda: _Path("chrome-stub")
+                cvp.capture_jobs = lambda *a, **k: {"browser_launches": 1, "samples": len(a[2]), "session_mode": "stub"}
+                _st_c = {"driver": cvp.DRIVER_OK, "missing": []}
+
+                def _mp_c(src, work):
+                    p = work / "probe.html"
+                    p.write_text("x", encoding="utf-8")
+                    return p, list(_st_c["missing"])
+
+                cvp.make_probe = _mp_c
+                cvp.read_driver_status = lambda *a, **k: _st_c["driver"]
+                cvp.probe_head = lambda chrome, probe, sid, start, work, total, verbose, size, pre_captured=None: {
+                    "sid": sid, "start": start, "frames": [(start, 0.3)],
+                    "min_cov": 0.3, "min_t": start, "cov_at_mark": 0.3, "rise_t": 1.0}
+                cvp.probe_boundary = (
+                    lambda chrome, probe, sid, start, work, total, verbose, size, pre_captured=None: {
+                        "sid": sid, "start": start, "frames": [(start, 0.2)], "blanks": []})
+                hf_c = tmpc / "legal.html"
+                hf_c.write_text(_T_HTML, encoding="utf-8")
+
+                def _run_heads(driver, missing):
+                    _st_c.update(driver=driver, missing=missing)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        rc = cvp.run_heads(hf_c, True, True)
+                    txt = (buf.getvalue().replace(str(tmpc), "<TMP>")
+                           .replace(tmpc.name, "<TMP>"))
+                    objs = [json.loads(x[x.index("{"):]) for x in txt.splitlines()
+                            if x.strip().startswith("{")]
+                    return rc, txt, (objs[-1] if objs else {})
+
+                def _run_bnds(driver, missing):
+                    _st_c.update(driver=driver, missing=missing)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        rc = cvp.run_boundaries(hf_c, True)
+                    txt = (buf.getvalue().replace(str(tmpc), "<TMP>")
+                           .replace(tmpc.name, "<TMP>"))
+                    return rc, txt
+
+                rc, txt, obj = _run_heads(cvp.DRIVER_OK, [])
+                tc.assert_true(rc == 0 and obj.get("status") == "OBSERVED",
+                               f"C1 合法驱动+素材在位 --heads 照常 0/OBSERVED：{rc} {obj}")
+                rc, txt, obj = _run_heads(cvp.DRIVER_NO_DRIVER, [])
+                tc.assert_equal(rc, 2, f"C2 无驱动 --heads 须 rc2：{rc}\n{txt[-300:]}")
+                tc.assert_true(obj.get("status") == "UNTESTED"
+                               and "no_driver" in str(obj.get("reason"))
+                               and "OBSERVED" not in txt,
+                               f"C2b --heads 无驱动 JSON status=UNTESTED+reason：{obj} / {txt[-200:]}")
+                rc, txt, obj = _run_heads(cvp.DRIVER_OK, ["assets/missing.png"])
+                tc.assert_equal(rc, 2, f"C3 缺素材 --heads 须 rc2：{rc}\n{txt[-300:]}")
+                tc.assert_true(obj.get("status") == "UNTESTED"
+                               and "assets/missing.png" in str(obj.get("reason"))
+                               and "OBSERVED" not in txt,
+                               f"C3b --heads 缺素材 JSON status=UNTESTED+reason：{obj}")
+                rc, txt = _run_bnds(cvp.DRIVER_OK, [])
+                tc.assert_true(rc == 0 and "OBSERVED" in txt,
+                               f"C4 合法驱动+素材在位 --boundaries 照常 0/OBSERVED：{rc} {txt[:200]}")
+                rc, txt = _run_bnds(cvp.DRIVER_NO_DRIVER, [])
+                tc.assert_true(rc == 2 and "UNTESTED" in txt and "no_driver" in txt,
+                               f"C5 无驱动 --boundaries 须 rc2 并点名：{rc} {txt[-300:]}")
+                rc, txt = _run_bnds(cvp.DRIVER_OK, ["assets/missing.png"])
+                tc.assert_true(rc == 2 and "UNTESTED" in txt
+                               and "assets/missing.png" in txt and "OBSERVED" not in txt,
+                               f"C6 缺素材 --boundaries 须 rc2 并点名：{rc} {txt[-300:]}")
+        finally:
+            (cvp.find_chrome, cvp.make_probe, cvp.probe_head,
+             cvp.probe_boundary, cvp.read_driver_status, cvp.BASE_DIR,
+             cvp.capture_jobs) = saved_hb
+
+        # ── D instant_preview manifest 驱动/素材门控与 FAIL 优先 ──
+        SIZE_OK = {"width": 1080, "height": 1920,
+                   "source": cvp.SRC_ATTR, "valid": True}
+        FIT_OK = {"time_src": "S-block", "has_timeline": True, "timeline_duration": 40.0,
+                  "samples": 9, "measured_nodes": 1,
+                  "nodes": [{"key": "k", "cpl": 8.0, "capacity": 12.0, "lines": 3,
+                             "chars": 24, "font_px": 22.0, "box_w": 264, "at": 12.0}]}
+        FIT_BAD = {"time_src": "S-block", "has_timeline": True, "timeline_duration": 40.0,
+                   "samples": 16, "measured_nodes": 1,
+                   "nodes": [{"key": "塌陷", "cpl": 1.5, "capacity": 2.0, "lines": 4,
+                              "chars": 6, "font_px": 22.0, "box_w": 44, "at": 12.0}]}
+        BAR_OK = {"time_src": "S-block", "samples": 9, "measured_nodes": 1,
+                  "nodes": [{"key": "s1:#chart:bar-group", "overflow_px": -12.0,
+                             "content_top": 900.0, "union_top": 912.0,
+                             "box_h": 240, "at": 12.0}]}
+        BAR_FAIL = {"time_src": "S-block", "samples": 13, "measured_nodes": 2,
+                    "nodes": [{"key": "s3:#bars:bar-group", "overflow_px": 38.2,
+                               "content_top": 1500.0, "union_top": 1461.8,
+                               "box_h": 380, "at": 5.5}]}
+        LAYOUT_OK = {"time_src": "S-block", "samples": 9, "measured_nodes": 1,
+                     "nodes": [{"key": "s1", "canvas": {"w": 1080, "h": 1920},
+                                "readings": [{"at": 3.0,
+                                              "ink": {"x": 40, "y": 400, "w": 1000,
+                                                      "h": 600}}]}]}
+        SCENES_D = [{"sceneId": 1, "frame": "start", "time": 3.0,
+                     "file": "scene_1_start.png"}]
+        BASE_MANIFEST = {
+            "scenes": SCENES_D, "composition_size": SIZE_OK,
+            "timeline_driver": {"status": "ok", "via": "tl"}, "missing_assets": [],
+            "text_fit": FIT_OK, "bar_overflow": BAR_OK, "layout_fill": LAYOUT_OK,
+        }
+
+        def _drive_ip(manifest_obj, fit_payload, bar_payload, safety_violations=None):
+            with tempfile.TemporaryDirectory() as td_ip:
+                tmpip = _Path(td_ip)
+                hd = tmpip / "proj"
+                hd.mkdir()
+                hp = hd / "index.html"
+                hp.write_text('<div id="root" data-width="1080" data-height="1920" '
+                              'data-duration="40"><div data-scene-id="s1">x</div></div>'
+                              '<script>var T = { s1: 3.0 };</script>', encoding="utf-8")
+                cfp = tmpip / "cfg.json"
+                cfp.write_text(json.dumps({
+                    "cover_duration": 0, "video_duration": 40,
+                    "scenes": [{"scene_id": "s1", "start": 0.0, "end": 40.0}],
+                    "paths": {"temp_subdir": "t162_preview"}}, ensure_ascii=False),
+                    encoding="utf-8")
+                (tmpip / "程序文件" / "脚本").mkdir(parents=True)
+                (tmpip / "程序文件" / "脚本" / "preview_capture.js").write_text(
+                    "// stub", encoding="utf-8")
+
+                def _rf(payload, name):
+                    p = tmpip / name
+                    p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                    return p
+
+                argv_extra = [
+                    "--text-fit-rules=" + str(_rf(fit_payload, "fit.json")),
+                    "--bar-overflow-rules=" + str(_rf(bar_payload, "bar.json")),
+                    "--cue-reveal-rules=" + str(_rf({"cue_reveal_sync": {
+                        "pre_seconds": 0.15, "post_seconds": 0.35,
+                        "visible_opacity_min": 0.05}}, "cue.json"))]
+
+                def fake_run(cmd, *a, **k):
+                    cd = _Path(cmd[4])
+                    cd.mkdir(parents=True, exist_ok=True)
+                    for e in manifest_obj.get("scenes", []):
+                        Image.new("RGB", (40, 40), (0, 0, 0)).save(cd / e["file"])
+                    (cd / "capture_manifest.json").write_text(
+                        json.dumps(manifest_obj, ensure_ascii=False), encoding="utf-8")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                saved = (ip.ROOT, ip.PREVIEW_TEMP, ip.QUALITY_DIR,
+                         ip.subprocess.run, ip.check_preview_safety, _sys.argv)
+                buf, ebuf = io.StringIO(), io.StringIO()
+                try:
+                    ip.ROOT = tmpip
+                    ip.PREVIEW_TEMP = tmpip / "chrome_preview"
+                    ip.QUALITY_DIR = tmpip / "quality"
+                    ip.subprocess.run = fake_run
+                    if safety_violations is not None:
+                        ip.check_preview_safety = lambda *a, **k: list(safety_violations)
+                    _sys.argv = ["instant_preview.py", "--html", str(hp),
+                                 "--config", str(cfp), "--chrome", _sys.executable] + argv_extra
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(ebuf):
+                        rc = ip.main()
+                finally:
+                    (ip.ROOT, ip.PREVIEW_TEMP, ip.QUALITY_DIR,
+                     ip.subprocess.run, ip.check_preview_safety, _sys.argv) = saved
+                rp = tmpip / "过程产物" / "临时产物" / "t162_preview" / "preview_report.txt"
+                rep = rp.read_text(encoding="utf-8") if rp.exists() else ""
+
+                def _cl(s):
+                    return s.replace(str(tmpip), "<TMP>").replace(tmpip.name, "<TMP>")
+                return rc, _cl(buf.getvalue() + ebuf.getvalue()), _cl(rep)
+
+        FIT_RULES = {"text_fit": {"min_chars_per_line": 6, "min_lines": 2, "min_chars": 6}}
+        BAR_RULES = {"bar_overflow": {"tolerance_px": 2}}
+
+        def _m(**over):
+            m = json.loads(json.dumps(BASE_MANIFEST))
+            m.update(over)
+            return m
+
+        rc, out, rep = _drive_ip(_m(), FIT_RULES, BAR_RULES)
+        tc.assert_equal(rc, 0, f"D1 合法驱动+素材在位 rc=0：{rc}\n{out[-400:]}")
+        tc.assert_true("[TIMELINE-DRIVER] PASS" in out and "[ASSET-REFS] PASS" in out,
+                       f"D1b 合法轮驱动/素材均 PASS：\n{out[-400:]}")
+        tc.assert_true("填充率中位" in out, f"D1c 合法轮填充率正常输出：\n{out[-400:]}")
+
+        rc, out, rep = _drive_ip(_m(timeline_driver={"status": "no_driver", "via": None}),
+                                 FIT_RULES, BAR_RULES)
+        tc.assert_equal(rc, 3, f"D2 无驱动 manifest 须 exit 3：{rc}\n{out[-400:]}")
+        tc.assert_true("[TIMELINE-DRIVER] UNTESTED" in out and "no_driver" in out,
+                       f"D2b 无驱动须点名 status：\n{out[-300:]}")
+        tc.assert_true("[UNTESTED] 时间轴不可驱动" in rep,
+                       f"D2c 报告面同步点名未测：\n{rep[-300:]}")
+        tc.assert_true("[LAYOUT-FULLNESS] UNTESTED" in out and "填充率中位" not in out,
+                       f"D2d 驱动未确认不出正常填充率读数：\n{out[-400:]}")
+
+        m3 = _m()
+        m3.pop("timeline_driver")
+        rc, out, rep = _drive_ip(m3, FIT_RULES, BAR_RULES)
+        tc.assert_equal(rc, 3, f"D3 缺 timeline_driver 字段须 exit 3：{rc}")
+        tc.assert_true("[TIMELINE-DRIVER] UNTESTED" in out,
+                       f"D3b 缺驱动字段须点名未测：\n{out[-300:]}")
+
+        rc, out, rep = _drive_ip(_m(timeline_driver={"status": "seek_error", "via": "tl"}),
+                                 FIT_RULES, BAR_RULES)
+        tc.assert_equal(rc, 3, f"D4 seek_error 须 exit 3：{rc}")
+        tc.assert_true("seek_error" in out, f"D4b seek_error 须点名：\n{out[-300:]}")
+
+        rc, out, rep = _drive_ip(_m(missing_assets=["assets/missing.png"]),
+                                 FIT_RULES, BAR_RULES)
+        tc.assert_equal(rc, 3, f"D5 缺素材须 exit 3：{rc}\n{out[-400:]}")
+        tc.assert_true("[ASSET-REFS] UNTESTED" in out and "assets/missing.png" in out,
+                       f"D5b 缺素材须点名：\n{out[-300:]}")
+        tc.assert_true("[UNTESTED] 引用素材无法定位" in rep,
+                       f"D5c 报告面同步点名：\n{rep[-300:]}")
+        tc.assert_true("[LAYOUT-FULLNESS] UNTESTED" in out and "填充率中位" not in out,
+                       f"D5d 缺素材不出正常填充率读数：\n{out[-400:]}")
+
+        m6 = _m()
+        m6.pop("missing_assets")
+        rc, out, rep = _drive_ip(m6, FIT_RULES, BAR_RULES)
+        tc.assert_equal(rc, 3, f"D6 缺 missing_assets 字段须 exit 3：{rc}")
+        tc.assert_true("[ASSET-REFS] UNTESTED" in out and "missing_assets" in out,
+                       f"D6b 缺素材状态字段须点名：\n{out[-300:]}")
+
+        rc, out, rep = _drive_ip(_m(timeline_driver={"status": "no_driver", "via": None},
+                                    text_fit=FIT_BAD), FIT_RULES, BAR_RULES)
+        tc.assert_equal(rc, 2, f"D7 无驱动+text_fit FAIL 仍 exit 2 优先：{rc}\n{out[-400:]}")
+        tc.assert_true("塌成竖排" in out, f"D7b text_fit FAIL 正文点名：\n{out[-300:]}")
+
+        rc, out, rep = _drive_ip(_m(missing_assets=["assets/missing.png"],
+                                    bar_overflow=BAR_FAIL), FIT_RULES, BAR_RULES)
+        tc.assert_equal(rc, 2, f"D8 缺素材+bar_overflow FAIL 仍 exit 2 优先：{rc}")
+        tc.assert_true("探出容器顶" in out, f"D8b bar FAIL 正文点名：\n{out[-300:]}")
+
+        rc, out, rep = _drive_ip(
+            _m(timeline_driver={"status": "no_driver", "via": None}),
+            FIT_RULES, BAR_RULES,
+            safety_violations=[{"scene": 1, "content_bottom": 1800,
+                                "overflow_px": 100, "time": 3.0}])
+        tc.assert_equal(rc, 2, f"D9 无驱动+安全区越界仍 exit 2 优先：{rc}")
+        tc.assert_true("safety zone" in out, f"D9b 安全区越界正文点名：\n{out[-300:]}")
+
+        m10 = _m()
+        m10.pop("composition_size")
+        rc, out, rep = _drive_ip(m10, FIT_RULES, BAR_RULES)
+        tc.assert_equal(rc, 3, f"D10 composition_size 既有门控保留（仍 exit 3）：{rc}")
+        tc.assert_true("画布尺寸未确认" in out,
+                       f"D10b 尺寸未确认仍点名：\n{out[-300:]}")
+
+        # ── E JS 暴露与行为（源码契约 + node 真跑取数函数） ──
+        js_src = (script_dir / "preview_capture.js").read_text(encoding="utf-8")
+        tc.assert_true("manifest.timeline_driver = driverInfo;" in js_src,
+                       "E1 preview_capture.js 须把驱动状态写入 manifest.timeline_driver")
+        tc.assert_true("manifest.missing_assets = assetScan.missing;" in js_src,
+                       "E1b preview_capture.js 须把缺失素材写入 manifest.missing_assets")
+        tc.assert_true("manifest.referenced_assets = assetScan.referenced;" in js_src,
+                       "E1b2 preview_capture.js 须把引用素材清单写入 manifest.referenced_assets（与 missing_assets 同形列表）")
+        main_src = inspect.getsource(ip.main)
+        tc.assert_true('manifest.get("timeline_driver")' in main_src
+                       and 'manifest.get("missing_assets")' in main_src,
+                       "E1c instant_preview 主链须消费这两个 manifest 字段")
+
+        node_e = shutil.which("node")
+        tc.assert_true(node_e is not None, "E0 node 在位（JS 取数行为对撞前提）")
+        if node_e is not None:
+            with tempfile.TemporaryDirectory() as td_e:
+                te = _Path(td_e)
+                (te / "assets").mkdir()
+                (te / "assets" / "a.png").write_bytes(b"X")
+                hp_e = te / "index.html"
+                hp_e.write_text(
+                    '<html><body>'
+                    '<img src="./assets/a.png">'
+                    '<img src="assets/missing.png">'
+                    '<img src="https://cdn.example/x.png">'
+                    '<img src="data:image/png;base64,AA">'
+                    '</body></html>', encoding="utf-8")
+                harness = (
+                    'const Module = require("module");\n'
+                    'const orig = Module._load;\n'
+                    'Module._load = function (request) {\n'
+                    '    if (request === "puppeteer-core") return {};\n'
+                    '    return orig.apply(this, arguments);\n'
+                    '};\n'
+                    'const pc = require(process.argv[2]);\n'
+                    'const out = { scan: pc.scanReferencedAssets(process.argv[3]), driver: {} };\n'
+                    '(async () => {\n'
+                    '  const mk = (setup) => ({ evaluate: async (fn) => {\n'
+                    '      setup(); return await fn(); } });\n'
+                    '  out.driver.no_driver = await pc.readTimelineDriver(mk(() => {\n'
+                    '      globalThis.window = {}; delete globalThis.tl;\n'
+                    '  }));\n'
+                    '  out.driver.ok_tl = await pc.readTimelineDriver(mk(() => {\n'
+                    '      globalThis.window = {};\n'
+                    '      globalThis.tl = { pause(){}, seek(){} };\n'
+                    '  }));\n'
+                    '  out.driver.ok_reg = await pc.readTimelineDriver(mk(() => {\n'
+                    '      delete globalThis.tl;\n'
+                    '      globalThis.window = { __timelines: { main: { pause(){}, seek(){} } } };\n'
+                    '  }));\n'
+                    '  out.driver.seek_error = await pc.readTimelineDriver(mk(() => {\n'
+                    '      globalThis.window = {};\n'
+                    '      globalThis.tl = { pause(){}, seek(){ throw new Error("boom"); } };\n'
+                    '  }));\n'
+                    '  out.driver.no_seek = await pc.readTimelineDriver(mk(() => {\n'
+                    '      globalThis.window = {};\n'
+                    '      globalThis.tl = { pause(){} };\n'
+                    '  }));\n'
+                    '  console.log(JSON.stringify(out));\n'
+                    '})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });\n'
+                )
+                hjs = te / "harness.js"
+                hjs.write_text(harness, encoding="utf-8")
+                r_e = _sp.run(
+                    [node_e, str(hjs), str(script_dir / "preview_capture.js"), str(hp_e)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=120)
+                try:
+                    data_e = json.loads((r_e.stdout or "").strip().splitlines()[-1])
+                except Exception:
+                    data_e = {}
+                tc.assert_true(bool(data_e),
+                               f"E1d node harness 须回传 JSON：{r_e.stdout[-200:]} {r_e.stderr[-300:]}")
+                scan_e = data_e.get("scan") or {}
+                tc.assert_equal(scan_e.get("missing"), ["assets/missing.png"],
+                                f"E2 缺失素材清单须恰命中缺件（http/data 不取）：{scan_e}")
+                tc.assert_equal(scan_e.get("referenced"),
+                                ["assets/a.png", "assets/missing.png"],
+                                f"E2b 相对引用清单去重保序且排除协议头/data URI：{scan_e}")
+                drv_e = data_e.get("driver") or {}
+                tc.assert_equal((drv_e.get("no_driver") or {}).get("status"), "no_driver",
+                                f"E3 无 tl/注册表须判 no_driver：{drv_e.get('no_driver')}")
+                _ok = drv_e.get("ok_tl") or {}
+                tc.assert_true(_ok.get("status") == "ok" and _ok.get("via") == "tl",
+                               f"E3b 全局 tl 可 seek 须判 ok：{_ok}")
+                _reg = drv_e.get("ok_reg") or {}
+                tc.assert_true(_reg.get("status") == "ok"
+                               and "__timelines" in str(_reg.get("via")),
+                               f"E3c 单条 __timelines 可 seek 须判 ok：{_reg}")
+                tc.assert_equal((drv_e.get("seek_error") or {}).get("status"), "seek_error",
+                                f"E3d seek 抛错须判 seek_error：{drv_e.get('seek_error')}")
+                tc.assert_equal((drv_e.get("no_seek") or {}).get("status"), "seek_error",
+                                f"E3e 只有 pause 无 seek 须判 seek_error：{drv_e.get('no_seek')}")
+
+        # ── F 资产引用扫描口径：相对导航不误报、srcset data URI 不拆伪引用、JS/Python 同口径 ──
+        with tempfile.TemporaryDirectory() as td_f:
+            tf = _Path(td_f)
+            fx = tf / "fix"
+            (fx / "assets").mkdir(parents=True)
+            (fx / "assets" / "a.png").write_bytes(b"A")
+            (fx / "assets" / "poster.jpg").write_bytes(b"P")
+            (fx / "next.html").write_text("<!doctype html><title>next</title>", encoding="utf-8")
+            (fx / "style.css").write_text("body{}", encoding="utf-8")
+            (fx / "app.js").write_text("//", encoding="utf-8")
+            (fx / "nav_link_missing.html").write_text(
+                '<!doctype html><a href="next_missing.html">下一页</a>'
+                '<img src="assets/a.png">', encoding="utf-8")
+            (fx / "nav_link_existing.html").write_text(
+                '<!doctype html><a href="next.html">下一页</a>'
+                '<img src="assets/a.png">', encoding="utf-8")
+            (fx / "anchor_ok.html").write_text(
+                '<!doctype html><a href="#section">跳转</a>'
+                '<img src="assets/a.png">', encoding="utf-8")
+            (fx / "srcset_data.html").write_text(
+                '<!doctype html><img srcset="data:image/png;base64,AAAA 1x, assets/a.png 2x">',
+                encoding="utf-8")
+            (fx / "real_missing.html").write_text(
+                '<img src="assets/nope.png">'
+                '<img srcset="assets/miss1.png 1x, assets/a.png 2x">'
+                '<a href="gone.html">g</a>', encoding="utf-8")
+            (fx / "scheme_nav.html").write_text(
+                '<a href="mailto:a@b.c">m</a><a href="tel:123">t</a>'
+                '<a href="javascript:void(0)">j</a>'
+                '<link rel="stylesheet" href="style.css">'
+                '<img src="assets/a.png">', encoding="utf-8")
+            (fx / "media_refs.html").write_text(
+                '<div style="background:url(\'assets/a.png\')"></div>'
+                '<video poster="assets/poster.jpg"></video>'
+                '<script src="app.js"></script>', encoding="utf-8")
+            f_names = ["nav_link_missing.html", "nav_link_existing.html", "anchor_ok.html",
+                       "srcset_data.html", "real_missing.html", "scheme_nav.html",
+                       "media_refs.html"]
+
+            def _py_scan(name):
+                src = (fx / name).read_text(encoding="utf-8")
+                refs = cvp.relative_asset_refs(src)
+                wdir = tf / ("w_" + name)
+                wdir.mkdir()
+                missing = cvp.copy_referenced_assets(fx / name, wdir, refs)
+                return {"refs": refs, "missing": missing}
+
+            py_f = {n: _py_scan(n) for n in f_names}
+            tc.assert_equal(py_f["nav_link_missing.html"]["refs"], ["assets/a.png"],
+                            f"F1 相对导航 <a href> 不当作素材引用：{py_f['nav_link_missing.html']}")
+            tc.assert_equal(py_f["nav_link_missing.html"]["missing"], [],
+                            "F2 缺目标导航链接不产缺失素材（原误报 next_missing.html）")
+            tc.assert_equal(py_f["nav_link_existing.html"]["refs"], ["assets/a.png"],
+                            f"F3 存在目标导航链接也不进引用清单：{py_f['nav_link_existing.html']}")
+            tc.assert_equal(py_f["anchor_ok.html"]["refs"], ["assets/a.png"],
+                            f"F4 锚点导航继续忽略：{py_f['anchor_ok.html']}")
+            tc.assert_equal(py_f["srcset_data.html"]["refs"], ["assets/a.png"],
+                            f"F5 srcset data URI 不得拆出伪引用（无 AAAA）：{py_f['srcset_data.html']}")
+            tc.assert_equal(py_f["srcset_data.html"]["missing"], [],
+                            "F6 srcset data URI 不产生缺失项")
+            tc.assert_equal(py_f["real_missing.html"]["refs"],
+                            ["assets/nope.png", "assets/miss1.png", "assets/a.png"],
+                            f"F7 真实相对素材（含 srcset 真实路径）继续检测：{py_f['real_missing.html']}")
+            tc.assert_equal(py_f["real_missing.html"]["missing"],
+                            ["assets/nope.png", "assets/miss1.png"],
+                            f"F8 真实缺失素材门控不回退：{py_f['real_missing.html']}")
+            tc.assert_equal(py_f["scheme_nav.html"]["refs"], ["style.css", "assets/a.png"],
+                            f"F9 mailto/tel/javascript 与 <a> 不取，stylesheet 继续取：{py_f['scheme_nav.html']}")
+            tc.assert_equal(py_f["media_refs.html"]["refs"],
+                            ["assets/a.png", "assets/poster.jpg", "app.js"],
+                            f"F10 CSS url()/poster/script 继续检测：{py_f['media_refs.html']}")
+
+            node_f = shutil.which("node")
+            tc.assert_true(node_f is not None, "F11 node 在位（JS/Python 口径对撞前提）")
+            if node_f is not None:
+                harness_f = (
+                    'const Module = require("module");\n'
+                    'const orig = Module._load;\n'
+                    'Module._load = function (request) {\n'
+                    '    if (request === "puppeteer-core") return {};\n'
+                    '    return orig.apply(this, arguments);\n'
+                    '};\n'
+                    'const pc = require(process.argv[2]);\n'
+                    'const out = {};\n'
+                    'for (const p of process.argv.slice(3)) {\n'
+                    '    out[p.split(/[\\\\/]/).pop()] = pc.scanReferencedAssets(p);\n'
+                    '}\n'
+                    'console.log(JSON.stringify(out));\n'
+                )
+                hfjs = tf / "harness_f.js"
+                hfjs.write_text(harness_f, encoding="utf-8")
+                r_f = _sp.run(
+                    [node_f, str(hfjs), str(script_dir / "preview_capture.js")]
+                    + [str(fx / n) for n in f_names],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=120)
+                try:
+                    js_f = json.loads((r_f.stdout or "").strip().splitlines()[-1])
+                except Exception:
+                    js_f = {}
+                tc.assert_true(bool(js_f) and all(n in js_f for n in f_names),
+                               f"F12 node harness 须回传全部夹具扫描：{r_f.stdout[-200:]} {r_f.stderr[-300:]}")
+                if js_f:
+                    js_nav = (js_f.get("nav_link_missing.html") or {})
+                    tc.assert_equal(js_nav.get("referenced"), ["assets/a.png"],
+                                    f"F13 JS 相对导航不当作素材引用：{js_nav}")
+                    tc.assert_equal(js_nav.get("missing"), [],
+                                    "F14 JS 缺目标导航不算缺失素材（原误报 next_missing.html）")
+                    js_srcset = (js_f.get("srcset_data.html") or {})
+                    tc.assert_equal(js_srcset.get("referenced"), ["assets/a.png"],
+                                    f"F15 JS srcset data URI 忽略且真实路径保留：{js_srcset}")
+                    tc.assert_equal(js_srcset.get("missing"), [],
+                                    "F16 JS srcset data URI 不产生缺失项")
+                    js_real = (js_f.get("real_missing.html") or {})
+                    tc.assert_equal(js_real.get("missing"),
+                                    ["assets/nope.png", "assets/miss1.png"],
+                                    f"F17 JS 真实缺失素材门控不回退：{js_real}")
+                    js_media = (js_f.get("media_refs.html") or {})
+                    tc.assert_equal(js_media.get("referenced"),
+                                    ["assets/a.png", "assets/poster.jpg", "app.js"],
+                                    f"F18 JS CSS url()/poster/script 与 Python 同口径：{js_media}")
+                    js_scheme = (js_f.get("scheme_nav.html") or {})
+                    tc.assert_equal(js_scheme.get("referenced"), ["style.css", "assets/a.png"],
+                                    f"F19 JS mailto/tel/javascript 不取，stylesheet 继续取：{js_scheme}")
+                    parity = []
+                    for n in f_names:
+                        j = js_f.get(n) or {}
+                        if j.get("referenced") != py_f[n]["refs"] or \
+                                j.get("missing") != py_f[n]["missing"]:
+                            parity.append({"file": n, "js": j, "py": py_f[n]})
+                    tc.assert_equal(parity, [],
+                                    f"F20 JS/Python 对同一夹具的 referenced/missing 口径须一致：{parity}")
+        tc.mark_passed()
+    except Exception as e:
+        import traceback
+        tc.mark_failed("timeline_driver_and_missing_asset_gate error: " + str(e) + "\n"
+                       + traceback.format_exc())
     return tc
 
 

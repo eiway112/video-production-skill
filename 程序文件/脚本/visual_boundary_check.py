@@ -277,6 +277,13 @@ def run_check(video_path, scenes, ffmpeg_exe="ffmpeg", subtitle_lines=2):
     violations = []
     untested = []        # 检查项未能完成 → 整体不得判通过
     not_applicable = []  # 按规则合法不适用 → 不阻断，也不计通过
+    if not measured:
+        untested.append({
+            "scene": "frame",
+            "check": "frame_height",
+            "reason": "画布高度实测失败（probe_frame_height 返回 None），"
+                      "回退 1080 仅用于继续测量，不得据此判通过",
+        })
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         for scene in scenes:
@@ -446,6 +453,8 @@ def run_check(video_path, scenes, ffmpeg_exe="ffmpeg", subtitle_lines=2):
         "counts": counts,
         "untested": untested,
         "not_applicable": not_applicable,
+        "frame_height": frame_h,
+        "frame_height_source": ("measured" if measured else "unmeasured"),
     }
 
     print()
@@ -521,6 +530,8 @@ def main():
             "not_applicable": summary["not_applicable"],
             "safety_line": (results[0].get("safety_line") if results
                             else subtitle_safety_line(BASELINE_FRAME_H)),
+            "frame_height": summary.get("frame_height"),
+            "frame_height_source": summary.get("frame_height_source"),
             "scenes": results,
         }, f, indent=2, ensure_ascii=False)
     print(f"\nReport: {report_path}")

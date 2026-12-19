@@ -25,6 +25,12 @@
     "min_observable_offset_chars": 6,
     "description": "词级 cue 落点预检（cue_resolve.py --narration）的『差值偏弱』档位：段内字数偏移低于此值即判『挂 cue 等于没挂』，只 WARN 不降格（它不是违规）。单位是**字数**，不换算成秒——预检面零 ASR 零渲染，拿不到真实秒。取值依据：2026-10-12 一支真实交付 27 条 cue 的实测回归斜率 4.76 字/秒，踩坑清单另记 3.87–3.95 区间；按最慢档折算，6 字 ≈ 1.5s，落在可观测边界之上。2026-10-16 单源收敛：该值此前只住 cue_resolve.py:405 的常量，注释与 AGENTS.md 的换算率各写一份（4.0 / 4.76），现阈值入本节，常量降为取不回时的兜底并打印归因。"
   },
+  "cue_reveal_sync": {
+    "pre_seconds": 0.15,
+    "post_seconds": 0.35,
+    "visible_opacity_min": 0.05,
+    "description": "词级 CUE 与元素揭示时序门禁。预览期对每个 data-cue-at 元素，取其 CUE 绝对时刻前 pre_seconds 与后 post_seconds 两帧：前帧有效不透明度达到 visible_opacity_min 且视口内布局面积非零即判提前露出；后帧未达到即判 CUE 时不可见；CUE 键缺失或时刻越出场窗判 FAIL，场首 CUE 或场首/场尾完整取样窗不足转 UNTESTED。驱动源优先渲染器注册表；场界从 S-block/T-block/config 中选一个能覆盖全部声明的来源，不逐节点混用。阈值只在此声明一处，取数在 preview_capture.js，四态裁定在 instant_preview.py。"
+  },
   "box_overlap": {
     "min_overlap_px": 24,
     "min_covered_glyphs": 1,

@@ -176,13 +176,18 @@ _MEASURE_JS = r"""
 """
 
 
-def _dump_dom(chrome: Path, probe: Path, work: Path) -> str:
-    """用 headless Chrome dump 执行后的 DOM，取回测量结果。"""
+def _dump_dom(chrome: Path, probe: Path, work: Path, size) -> str:
+    """用 headless Chrome dump 执行后的 DOM，取回测量结果。
+
+    `size` 必填（画布实测尺寸）：此前写死竖屏字面量，横屏件（92 份项目里 72 份声明
+    1920×1080）的溢出读数是在错误视口下量的——页内 `canvasSize()` 已把不符
+    打印出来却无人裁定，属"有读数、无消费"（2026-12-04 复盘 P2 同族孪生）。
+    """
     profile = work / "profile"
     cmd = [
         str(chrome), "--headless=new", "--disable-gpu", "--no-sandbox",
         f"--user-data-dir={profile}",
-        "--hide-scrollbars", "--window-size=1080,1920",
+        "--hide-scrollbars", f"--window-size={size[0]},{size[1]}",
         "--virtual-time-budget=8000", "--force-device-scale-factor=1",
         "--dump-dom", probe.as_uri(),
     ]
@@ -216,7 +221,11 @@ def measure(html_src: Path, tolerance_px: float = DEFAULT_TOLERANCE_PX):
         refs = cvp.relative_asset_refs(src)
         missing = cvp.copy_referenced_assets(html_src, work, refs)
         chrome = cvp.find_chrome()
-        dom = _dump_dom(chrome, probe, work)
+        vw, vh, vsrc = cvp.viewport_for(html_src)
+        if not cvp.viewport_confirmed(vsrc):
+            raise RuntimeError(
+                f"画布尺寸未确认（来源：{vsrc}），不得按回落视口产出可信几何读数")
+        dom = _dump_dom(chrome, probe, work, (vw, vh))
         data = _parse(dom)
     if data.get("error"):
         raise RuntimeError(f"页面内测量报错：{data['error']}")
@@ -294,6 +303,9 @@ def main() -> int:
     print(f"[INFO] 页面视口 {vp.get('w')}×{vp.get('h')}；"
           f"项目声明画布 {canvas.get('w')}×{canvas.get('h')}"
           f"（{'固定 px，测量不受视口影响' if canvas.get('fixed') else '未声明固定画布，读数随视口变，可能失真'}）")
+    if canvas.get("fixed") and (vp.get("w"), vp.get("h")) != (canvas.get("w"), canvas.get("h")):
+        print(f"[WARN] 视口与声明画布不符——溢出读数不是成片读数（探针视口取 data-width/height，"
+              "不符即 Chrome 未按请求尺寸建窗，须点名而非默认采信）")
     scenes = data.get("scenes", [])
 
     if missing:

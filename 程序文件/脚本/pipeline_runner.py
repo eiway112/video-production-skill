@@ -47,12 +47,15 @@ from typing import Any, Dict
 from pathlib import Path
 from _gsap_time_utils import parse_scene_map
 from pipeline_state_fingerprint import compute_inputs_fingerprint
-from _script_env import (ROOT, VENV_PYTHON, delivery_notes_candidates,
+from _script_env import (ROOT, VENV_PYTHON, DELIVERY_COMMIT_MARKER,
+                         DELIVERY_PUBLICATION_MARKER, delivery_candidate_path,
+                         delivery_notes_candidates,
                          resolve_delivery_names, revision_base_stem,
                          validate_managed_name)
 from script_interface import atomic_write_json
 from media_qa_gate import inspect_frame_content
 import _gate_status as gs
+import completion_audit_contract as audit_contract
 import delivery_acceptance as acceptance
 
 # 换包装时必须持住旧流对象，换完后还须持住本次造出的新代：旧 TextIOWrapper 一旦
@@ -881,13 +884,14 @@ class PipelineRunner:
     accept_render_env = False
     accept_text_fit_untested = False
     accept_bar_overflow_untested = False
+    accept_cue_reveal_untested = False
     accept_pause_untested = False
     acceptance_mode = acceptance.DEFAULT_ACCEPTANCE_MODE
     acceptance_status = None
     governance_evidence_dir = None
     business_acceptance_file = None
 
-    def __init__(self, config_path, html_project=None, quick_fix=False, force=False, gate_mode="render", shrink=True, fresh=False, no_scene_patch=False, confirm_fresh=False, accept_over_budget=False, accept_over_render=False, accept_media_untested=False, take_over_lock=False, accept_render_env=False, accept_text_fit_untested=False, accept_bar_overflow_untested=False, accept_pause_untested=False, acceptance_mode=None, governance_evidence_dir=None, business_acceptance_file=None):
+    def __init__(self, config_path, html_project=None, quick_fix=False, force=False, gate_mode="render", shrink=True, fresh=False, no_scene_patch=False, confirm_fresh=False, accept_over_budget=False, accept_over_render=False, accept_media_untested=False, take_over_lock=False, accept_render_env=False, accept_text_fit_untested=False, accept_bar_overflow_untested=False, accept_cue_reveal_untested=False, accept_pause_untested=False, acceptance_mode=None, governance_evidence_dir=None, business_acceptance_file=None):
         self.config_path = Path(config_path)
         if not self.config_path.is_absolute():
             # Search subdirectories (pipelines/, openmontage/, system/) then root
@@ -976,6 +980,7 @@ class PipelineRunner:
         # step_preview 与 instant_preview.adjudicate_bar_overflow）——与 text_fit 的开关
         # 各管各的面，不互相越界；测出溢出（FAIL）永不可放行
         self.accept_bar_overflow_untested = accept_bar_overflow_untested
+        self.accept_cue_reveal_untested = accept_cue_reveal_untested
         self.accept_pause_untested = accept_pause_untested
         self.lock = None
         self.last_log_path = None      # 最近一次 _run 的落盘日志（_fail 透传用）
@@ -1357,6 +1362,7 @@ class PipelineRunner:
                              # 只调它、不自写正则）——同 timeline 步那条 cue_resolver，
                              # 一个真身、两个消费者，登记面按各消费者的真实读取路径各记一次。
                              "cue_resolver": SCRIPTS / "cue_resolve.py",
+                             "cue_overwrite_scanner": SCRIPTS / "cue_overwrite_scan.js",
                              # 2026-10-13 停顿声明批（A06：登记面＝真实读取路径）。
                              # check_pause_declarations 只调 pause_marks.plan_scene/load_rules，
                              # 其读取链为 audio_sync_rules.pause_declaration（档位权威源）与
@@ -1454,6 +1460,7 @@ class PipelineRunner:
                              # 与 preview 批那条 capture_script 同族（取数真身不在登记面＝
                              # 新接入的判据对全部存量项目静默不生效）。
                              "cue_resolver": SCRIPTS / "cue_resolve.py",
+                             "cue_overwrite_scanner": SCRIPTS / "cue_overwrite_scan.js",
                              "audio_sync_rules": audio_rules,
                              "gsap_time_utils": gsap_utils,
                              "script": SCRIPTS / "adjust_timeline.py"},
@@ -1482,6 +1489,21 @@ class PipelineRunner:
                              "gate_status": gate_status,
                              "gsap_time_utils": gsap_utils,
                              "capture_script": SCRIPTS / "preview_capture.js",
+                             "cue_resolver": SCRIPTS / "cue_resolve.py",
+                             # 2026-12-04 复盘 P1-c：预览的 CUE 判据新增**独立第二数**——
+                             # instant_preview.load_cue_anchor_facts 现读
+                             # `_timeline_manifest.json` 重放每条 cue 的时刻与档位，与写盘块对撞
+                             # （旧形态下门禁与动画读同一个数值，降级/估算值结构上必然判 PASS）。
+                             # 该件是运行时产物且在 `_RUNTIME_ARTIFACT_INPUTS` 名单内（缺盘即
+                             # [FP-MISS] 点名，不静默零贡献）。不登记即"改了重放判据而预览缓存
+                             # 照常命中"＝A06 同族。
+                             "timeline_manifest": self.temp_dir / "_timeline_manifest.json",
+                             "text_fit_untested": "mode:" + (
+                                 "accept" if self.accept_text_fit_untested else "strict"),
+                             "bar_overflow_untested": "mode:" + (
+                                 "accept" if self.accept_bar_overflow_untested else "strict"),
+                             "cue_reveal_untested": "mode:" + (
+                                 "accept" if self.accept_cue_reveal_untested else "strict"),
                              "video_quality_rules": quality_dir / "video_quality_rules.json",
                              # 2026-11-21 观感决策点前移批：preview 报告新增
                              # [CHOREO-PREVIEW]，判据与文案真身住 choreography_profile.py；
@@ -1531,8 +1553,15 @@ class PipelineRunner:
                              "gate_status": gate_status,
                              "gsap_time_utils": gsap_utils,
                              "mode": "mode:" + ("quick-fix" if self.quick_fix else "full"),
+                             # 2026-12-07 A1：本步末端由 enhance 按 `_script_env` 的候选落点
+                             # 单源封存候选件（`--stage-candidate`）。改了该单源而本步缓存照
+                             # 命中＝候选件写去旧路径、终检与报告量不到它——A06 同族。
+                             "script_env": SCRIPTS / "_script_env.py",
                              "script": enhance_script},
-            "delivery":     {"config": self._technical_config_input(), "video": self._delivery_paths()[0],
+            # 2026-12-18 A1 第4批：登记面＝本步真实校验的被测媒体（候选/槽位同内容哈希），
+            # 不再锚交付槽位——发布前后指纹不翻，避免下轮因槽位出现而必判 inputs-changed。
+            "delivery":     {"config": self._technical_config_input(),
+                             "video": self._qualified_media()[0],
                              "srt": self._delivery_paths()[1]},
             # completion_report 消费 state 内容，但不能把 pipeline_state.json 整文件
             # 纳入指纹——本步骤完成时 mark_completed 会写回该文件（自引用回路，
@@ -1540,6 +1569,18 @@ class PipelineRunner:
             "completion_report": {"config": self._technical_config_input(),
                              "video": self._delivery_paths()[0],
                              "srt": self._delivery_paths()[1],
+                             # 2026-12-07 A1 交付恢复整改：本步在资格成立前真实读取的是
+                             # **候选件**（`--video-file` 传的就是它），发布后再写发布登记。
+                             # 二者不登记即"换了候选实物/重发布过而该步缓存照命中"（A06 同族）。
+                             # 发布后候选被移走 → 该项退化为 notfound，与登记时一致，不产生
+                             # 自失效回路（指纹按完成时刻的实物状态记录）。
+                             # 刻意**不**进 `_RUNTIME_ARTIFACT_INPUTS`：发布成功后候选件本该
+                             # 不在位，点名等于每轮常驻假告警——信号疲劳会淹没真问题。
+                             "candidate": self._staged_media(),
+                             "publication": self.temp_dir / DELIVERY_PUBLICATION_MARKER,
+                             # 候选落点与标记名单源住 _script_env（本步经 delivery_candidate_path
+                             # 取候选路径）；不登记即"改了候选落点而该步缓存照命中"。
+                             "script_env": SCRIPTS / "_script_env.py",
                              # 登记面补齐（2026-10-13，A06 同族）：本步登记面此前不含
                              # 报告脚本自身，故"改了报告逻辑而该步缓存照常命中"——新增的
                              # data_sources 节对全部存量项目静默不出现。frame_occupancy 是
@@ -1594,12 +1635,18 @@ class PipelineRunner:
         排除字段（均由本步骤自身或每次运行必然写入，属自引用来源）：
           - last_run：每次 mark_started 都会更新
           - steps.completion_report：本步骤自身记录（status/completed/input_fingerprint）
+          - skill_version.at / skill_version.upstream_age_hours：每轮 run() 起跑由
+            _skill_version_stamp() 写入（秒级时间 / 随钟漂），其余稳定字段照常参与摘要
         其余内容（其他步骤的记录等）全部参与摘要——任一上游步骤重跑/状态变化
         都会改变摘要，报告缓存随之失效。
         """
         stable = {k: v for k, v in self.state.data.items() if k != "last_run"}
         stable["steps"] = {k: v for k, v in stable.get("steps", {}).items()
                            if k != "completion_report"}
+        _sv = stable.get("skill_version")
+        if isinstance(_sv, dict):
+            stable["skill_version"] = {k: v for k, v in _sv.items()
+                                       if k not in ("at", "upstream_age_hours")}
         blob = json.dumps(stable, ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -1642,6 +1689,187 @@ class PipelineRunner:
                     "mtime_epoch": int(st.st_mtime), "sha256": h.hexdigest()}
         except OSError:
             return None
+
+    def _staged_media(self):
+        """本轮合格媒体的受管候选位置（与槽位同名；落点单源见 _script_env）。"""
+        video_path, _ = self._delivery_paths()
+        return delivery_candidate_path(self.temp_dir, video_path.name)
+
+    def _qualified_media(self):
+        """本步**实际被测对象** → (path, stage)，stage ∈ candidate / slot / absent。
+
+        存在理由（2026-12-07 A1 交付恢复整改）：`_delivery_paths()` 是 config 声明的
+        **交付目标**，不等于**被测位置**。旧形制里两者恒等（后处理一结束就落槽），于是
+        其后的终检/审计一旦红，唯一能移除无背书件的动作就是把成片从交付目录搬走——用户
+        只能手工搬回。现改为本模块只在候选位封存，被测对象即候选件；槽位只在资格成立后
+        才被写入。候选不在位而槽位在位＝上一轮已发布（缓存出口、standalone 跑法），据槽位
+        量；两者都不在位即 absent，调用方须 fail-closed，不得对不存在的对象出 PASS。
+        """
+        staged = self._staged_media()
+        if staged.exists():
+            return staged, "candidate"
+        video_path, _ = self._delivery_paths()
+        if video_path.exists():
+            return video_path, "slot"
+        return staged, "absent"
+
+    def _publication_record(self):
+        p = self.temp_dir / DELIVERY_PUBLICATION_MARKER
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+
+    def _publish_delivery_candidate(self):
+        """候选 → 交付槽位：资格成立后的唯一发布点，写入者仍是 enhance 的落槽函数。
+
+        三支身份核对（不做"约定不会出错"的假设）：①发布前后字节数逐字相等；②发布前后
+        sha256 逐字相等（`os.replace` 同卷改目录项，内容不变——若不等即对象被换过）；
+        ③封存时刻与发布时刻分别记录在同一份发布登记里，供"生成侧"与"发布侧"两类检查各
+        取所需。任何一支不成立即撤销发布并把件退回候选位，绝不留无背书件占槽。
+        """
+        candidate = self._staged_media()
+        video_path, _ = self._delivery_paths()
+        if not candidate.exists():
+            return False, None, f"候选件不在位，无从发布：{candidate}"
+        # 发布前置两道自证（HARD_GATES 之外再核一次，防"直接调发布"绕过媒体链）：
+        # ①postprocess 必须已过——候选件住在 temp，它合格与否只有媒体终检说得清；
+        # ②终检红项留痕（state.delivery_candidate.publishable=false）未被清除前不得发布。
+        # 这条不是"文档问题可以拦"，而是"真实媒体失败仍阻断发布"的正向表达。
+        if not self._gate_satisfied("postprocess"):
+            _pp = (self.state.data.get("steps", {}) or {}).get("postprocess", {}) or {}
+            return False, None, (f"postprocess 未通过（status={_pp.get('status')}），"
+                                 "候选件不得发布——媒体链判据先于交付动作")
+        _cand_state = self.state.data.get("delivery_candidate")
+        if isinstance(_cand_state, dict) and _cand_state.get("publishable") is False:
+            return False, None, (f"候选件带终检红项留痕（{_cand_state.get('reason')}）——"
+                                 "修媒体后重跑 postprocess，不得以文档修复名义发布")
+        # 已交付保护第三处落点（2026-12-07 A1）：`_delivery_slot_guard` 把守在 render 前置
+        # 与 postprocess 写入点，而本函数是**新增的第三次槽位写入时机**。缓存形制下
+        # postprocess 命中即不重跑（guard 不被执行），只要 completion_report 的输入变过
+        # （例：补交付说明）就会走到这里——此时槽位若正被台账在册，放行等于覆盖已交付成片。
+        if video_path.exists() and self._registry_entry(video_path.name):
+            return False, None, (f"交付槽位上的同名成片已在台账在册：{video_path.name}——"
+                                 "已交付成片不得被本轮发布覆盖（修订请改 config "
+                                 "paths.video_name 为 _修订NN，或把旧片移出成果目录）")
+        before = self._artifact_identity(candidate)
+        if before is None:
+            return False, None, f"候选件不可测量（发布前）：{candidate}"
+        try:
+            import enhance_video_audio as _eva
+        except Exception as exc:            # 发布入口不可用＝不能宣称交付
+            return False, None, (f"交付槽位唯一写入点不可加载（发布因此被拒，非媒体缺陷）："
+                                 f"{type(exc).__name__}: {exc}")
+        if not _eva._commit_delivery_slot(candidate, video_path, self.temp_dir, stage="slot"):
+            return False, None, "交付槽位写入失败（详见上一行 enhance 输出）"
+        after = self._artifact_identity(video_path)
+        if after is None:
+            self._retract_published_slot(video_path, candidate)
+            return False, None, f"发布后实物不可测量：{video_path}"
+        identity_ok = (after["sha256"] == before["sha256"]
+                       and after["size_bytes"] == before["size_bytes"])
+        sealed = {}
+        try:
+            _m = json.loads((self.temp_dir / DELIVERY_COMMIT_MARKER).read_text(encoding="utf-8"))
+            if isinstance(_m, dict):
+                sealed = {k: _m.get(k) for k in ("sealed_at", "committed_at", "stage")}
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            sealed = {}
+        publication = {
+            "output": str(video_path.resolve()),
+            "measured_from": str(candidate.resolve()),
+            "bytes_before_publish": before["size_bytes"],
+            "bytes_after_publish": after["size_bytes"],
+            "sha256_before_publish": before["sha256"],
+            "sha256_after_publish": after["sha256"],
+            "identity_matched": identity_ok,
+            "sealed_at": sealed.get("sealed_at") or sealed.get("committed_at"),
+            "published_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        if not identity_ok:
+            self._retract_published_slot(video_path, candidate)
+            atomic_write_json(self.temp_dir / DELIVERY_PUBLICATION_MARKER, publication)
+            return False, publication, (
+                f"发布前后实物身份不符（{before['size_bytes']}B/{before['sha256'][:12]}… → "
+                f"{after['size_bytes']}B/{after['sha256'][:12]}…）—— 已撤销发布，件退回候选位")
+        atomic_write_json(self.temp_dir / DELIVERY_PUBLICATION_MARKER, publication)
+        self.state.data["delivery_published"] = publication
+        if isinstance(_cand_state, dict):
+            _cand_state.update({"stage": "slot", "publishable": True,
+                                "published_at": publication["published_at"]})
+            self.state.data["delivery_candidate"] = _cand_state
+        print(f"  [PUBLISH] 资格成立，候选件已发布至交付槽位：{video_path.name} "
+              f"（封存 {publication['sealed_at']} / 发布 {publication['published_at']}，"
+              f"sha256 逐字一致）")
+        return True, publication, ""
+
+    def _rebind_report_to_slot(self, report_path, publication):
+        """发布后把报告的交付路径改指槽位——只在真实发布与身份核对之后执行。
+
+        改的是**路径归属**，不是结论：报告里 `video_file.sha256` 必须与发布登记的槽位件
+        逐字相等才允许改写；不等即拒绝（调用方撤销发布）——那说明报告量的对象与发布件
+        不是同一实物，一份对象的 PASS 不得套到另一份对象上。测量来源与发布依据同批写进
+        `data_sources.video_file`（measured_from / publication），报告仍可自证"结论从哪份
+        实物测来、发布到哪条路径"。不动 mtime、不倒填时间、不放大容差：三腿基准仍是 temp
+        登记里的封存时刻。
+        """
+        p = Path(report_path)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            return False, f"完工报告读不动，无法核对发布身份（{type(exc).__name__}）：{p}"
+        if not isinstance(data, dict):
+            return False, f"完工报告非对象形态，无从核对：{p}"
+        node = ((data.get("data_sources") or {}).get("video_file") or {})
+        reported_sha = node.get("sha256")
+        want_sha = publication.get("sha256_after_publish")
+        if not reported_sha or not want_sha or reported_sha != want_sha:
+            return False, (f"报告记录的实物与发布件 sha256 不符（报告 "
+                           f"{str(reported_sha)[:12]}… vs 发布 {str(want_sha)[:12]}…）"
+                           "—— 拒绝把结论改挂到另一份对象")
+        node["measured_from"] = node.get("path")
+        node["path"] = publication["output"]
+        node["declared_delivery_target"] = publication["output"]
+        node["publication"] = {k: publication.get(k) for k in (
+            "published_at", "sealed_at", "bytes_before_publish", "bytes_after_publish",
+            "sha256_before_publish", "sha256_after_publish", "identity_matched",
+            "measured_from")}
+        data["data_sources"]["video_file"] = node
+        try:
+            atomic_write_json(p, data)
+        except OSError as exc:
+            return False, f"报告交付路径改写未能落盘：{p}（{type(exc).__name__}）"
+        return True, ""
+
+    def _retract_published_slot(self, video_path, candidate):
+        """撤销本轮发布：把刚发布的件退回候选位（不删、不改字节、不碰已登记交付物）。"""
+        try:
+            video_path = Path(video_path)
+            candidate = Path(candidate)
+            if not video_path.exists():
+                return False, "槽位件已不在位，无需撤销"
+            if self._registry_entry(video_path.name):
+                return False, "该件在交付台账在册（本轮发布前既有），不撤销"
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(video_path, candidate)
+            # 发布事实必须随发布一起撤销：留着 delivery_published / publication 登记，
+            # 读状态的人看到的是"已发布"，而实物已回到候选位——即本批要消除的那个形态。
+            self.state.data.pop("delivery_published", None)
+            _pub = self._publication_record()
+            if isinstance(_pub, dict):
+                _pub["retracted_at"] = datetime.now().isoformat(timespec="seconds")
+                _pub["retracted_to"] = str(candidate)
+                try:
+                    atomic_write_json(self.temp_dir / DELIVERY_PUBLICATION_MARKER, _pub)
+                except OSError:
+                    pass
+            self.state.save()
+            print(f"  [PUBLISH] 已撤销发布：{video_path.name} 退回候选位 {candidate}")
+            return True, "已退回候选位"
+        except OSError as exc:
+            print(f"  WARNING: 撤销发布失败（槽位仍持有该件，须人工裁定）：{exc}")
+            return False, f"撤销失败：{exc}"
 
     def _delivery_blocked_steps(self):
         """返回阻断交付的步骤清单（未满足门禁的渲染链步骤）。
@@ -2293,6 +2521,10 @@ class PipelineRunner:
         full_render_total_seconds（累计成功+失败的全量渲染墙钟耗时）、
         scene_patch_attempts / scene_patch_hits、watchdog_kills。
         数据同时服务预算门禁判定与完工报告成本透出；真实基线校准阈值靠它积累。
+        A4 增补自动执行区间分账（仍住同一节，不另立成本台账）：
+        phase_totals_seconds 累计 external_render/pre_measurement/state_and_backup/
+        recovery_wait；last_render_phases_seconds 为最近一次全量渲染序列分项；
+        last_pre_measurement 记录前置三工具的耗时/复用/取数计数。
         """
         metrics = self.state.data.get("render_metrics")
         if not isinstance(metrics, dict):
@@ -2305,7 +2537,115 @@ class PipelineRunner:
                 "watchdog_kills": 0,
             }
             self.state.data["render_metrics"] = metrics
+        metrics.setdefault("phase_totals_seconds", {
+            "external_render": 0.0, "pre_measurement": 0.0,
+            "state_and_backup": 0.0, "recovery_wait": 0.0})
+        metrics.setdefault("last_render_phases_seconds", {
+            "external_render": 0.0, "pre_measurement": 0.0,
+            "state_and_backup": 0.0, "recovery_wait": 0.0})
         return metrics
+
+    def _record_render_phase(self, phase: str, seconds: float, detail=None) -> None:
+        """把自动执行区间耗时记入既有 render_metrics（累计 + 最近一次分项）。"""
+        metrics = self._render_metrics()
+        if not isinstance(metrics, dict):
+            return
+        totals = metrics.get("phase_totals_seconds")
+        if not isinstance(totals, dict):
+            totals = {}
+        totals[phase] = round(float(totals.get(phase, 0.0)) + max(0.0, float(seconds)), 3)
+        metrics["phase_totals_seconds"] = totals
+        last = metrics.get("last_render_phases_seconds")
+        if not isinstance(last, dict):
+            last = {"external_render": 0.0, "pre_measurement": 0.0,
+                    "state_and_backup": 0.0, "recovery_wait": 0.0}
+        last[phase] = round(float(last.get(phase, 0.0)) + max(0.0, float(seconds)), 3)
+        metrics["last_render_phases_seconds"] = last
+        if isinstance(detail, dict):
+            pre = metrics.get("last_pre_measurement")
+            if not isinstance(pre, dict):
+                pre = {}
+            pre.update(detail)
+            metrics["last_pre_measurement"] = pre
+        try:
+            self.state.save()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _observation_identity(self, kind: str) -> Dict[str, Any]:
+        """观察证据输入身份（HTML/时间/素材/画布/判据/浏览器驱动）；取数失败即不可复用。"""
+        try:
+            import content_vacuum_precheck as cv
+            return cv.observation_identity(kind, self.source_dir / "index.html")
+        except Exception as e:  # noqa: BLE001
+            return {"digest": "identity-error:%s" % type(e).__name__,
+                    "error": str(e)[:120]}
+
+    @staticmethod
+    def _identity_matches(entry, ident) -> bool:
+        if not isinstance(entry, dict) or not isinstance(ident, dict):
+            return False
+        prev = entry.get("identity")
+        return (isinstance(prev, dict)
+                and prev.get("digest") == ident.get("digest")
+                and isinstance(ident.get("digest"), str)
+                and not str(ident.get("digest")).startswith("identity-error:"))
+
+    _RENDER_PORT_RETRY_MAX = 1
+    _RENDER_PORT_RETRY_WAIT_SECONDS = 1.0
+    _ERR_UNSAFE_PORT_RE = re.compile(r"net::ERR_UNSAFE_PORT(?:\s+at\s+https?://[^\s\"']+)?")
+
+    def _classify_render_failure(self, log_path) -> Dict[str, Any]:
+        """渲染失败分类：端口未开始工作 / 中途浏览器退出 / 内容失败 / 其他。
+
+        ERR_UNSAFE_PORT 且页面未开始工作（page.goto failed / navigationFailures≥1 且无
+        中途退出/内容失败证据）才归端口类；同一错误多行打印去重后只记一次尝试。
+        日志不可读一律 unknown（不套用端口恢复）。
+        """
+        text = ""
+        try:
+            if log_path and Path(log_path).is_file():
+                text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if not text:
+            return {"category": "unknown", "reason": "log-unavailable",
+                    "error_signatures": [], "error_lines_count": 0,
+                    "attempts_counted": 1}
+        sigs = []
+        uniq_lines = []
+        for line in text.splitlines():
+            if "ERR_UNSAFE_PORT" not in line:
+                continue
+            norm = re.sub(r"\s+", " ", line.strip())[:300]
+            if norm not in uniq_lines:
+                uniq_lines.append(norm)
+        for m in self._ERR_UNSAFE_PORT_RE.findall(text):
+            norm = re.sub(r"\s+", " ", m.strip())
+            if norm not in sigs:
+                sigs.append(norm)
+        page_not_started = bool(
+            "ERR_UNSAFE_PORT" in text
+            and re.search(r"page\.goto failed|\"navigationFailures\"\s*:\s*[1-9]|"
+                          r"Failed:\s*net::ERR_UNSAFE_PORT", text))
+        mid_exit = bool(re.search(
+            r"Target closed|Session closed|browser has disconnected|Protocol error|"
+            r"Navigating frame was detached|TargetCloseError|browser process exited",
+            text, re.I))
+        content_fail = bool(re.search(
+            r"CONTENT INVALID|blank frames|content gate|Empty video|empty frames",
+            text, re.I))
+        base = {"error_signatures": sigs, "error_lines_count": len(uniq_lines),
+                "attempts_counted": 1}
+        if "ERR_UNSAFE_PORT" in text and page_not_started and not mid_exit and not content_fail:
+            return {"category": "unsafe_port_page_not_started",
+                    "reason": "err-unsafe-port-page-not-started", **base}
+        if mid_exit:
+            return {"category": "browser_exit_mid_render",
+                    "reason": "browser-exit-mid-render", **base}
+        if content_fail:
+            return {"category": "content_failure", "reason": "content-failure", **base}
+        return {"category": "other", "reason": "unclassified", **base}
 
     def _scene_patch_route(self):
         """增量渲染触发裁定 → (attempt, verdict, reason)。
@@ -2652,6 +2992,8 @@ class PipelineRunner:
         不同，本判据只决定要不要启动渲染。）
         """
         detail: Dict[str, Any] = {"source": "content_vacuum_precheck.py"}
+        ident = self._observation_identity("vacuum_precheck")
+        detail["identity"] = ident
         if self.force:
             detail.update({"decision": "bypassed_via_force"})
             self._record_vacuum_precheck(detail)
@@ -2665,11 +3007,56 @@ class PipelineRunner:
             self._record_vacuum_precheck(detail)
             print("  [VACUUM-PRECHECK] UNTESTED — 脚本或 HTML 不在位，本判据未执行（不阻断）")
             return True
+        prev = self.state.data.get("vacuum_precheck")
+        if (self._identity_matches(prev, ident)
+                and prev.get("decision") in ("passed", "blocked")
+                and ((prev.get("decision") == "passed" and prev.get("exit_code") == 0)
+                     or (prev.get("decision") == "blocked" and prev.get("exit_code") == 1))):
+            reused = dict(prev)
+            reused["identity"] = ident
+            reused["reused"] = True
+            reused["reused_at"] = datetime.now().isoformat(timespec="seconds")
+            self._record_vacuum_precheck(reused)
+            if reused["decision"] == "passed":
+                print("  [VACUUM-PRECHECK] REUSE — 输入身份一致，复用既有可信判定"
+                      "（未重跑取数）")
+                return True
+            msg = ("Content vacuum precheck failed before full render — a scene's main "
+                   "content enters too late (same criterion as visual_boundary_check "
+                   "CONTENT VACUUM). Full render skipped; fix the scene or use --force.")
+            self.state.mark_failed("render", msg, error_code=VERIFY_FAILED)
+            print("  BLOCKED: 空窗预判未通过（复用既有阻断判定，未重跑取数）——"
+                  "渲后 visual_boundary_check 也会判 FAIL，本次全量渲染已省下。")
+            return False
 
+        stats_path = None
+        tdir = getattr(self, "temp_dir", None)
+        if tdir:
+            try:
+                Path(tdir).mkdir(parents=True, exist_ok=True)
+                stats_path = Path(tdir) / "_cvp_precheck_stats.json"
+            except OSError:
+                stats_path = None
+        if stats_path is not None:
+            try:
+                stats_path.unlink()
+            except OSError:
+                pass
+        cmd = [str(VENV_PYTHON), str(script), str(html)]
+        if stats_path is not None:
+            cmd += ["--stats-json", str(stats_path)]
         rc = self._run(
-            [str(VENV_PYTHON), str(script), str(html)],
+            cmd,
             cwd=str(SCRIPTS), env=self.env, desc="content vacuum precheck"
         )
+        if stats_path is not None and stats_path.is_file():
+            try:
+                st = json.loads(stats_path.read_text(encoding="utf-8"))
+                detail.update({"browser_launches": st.get("browser_launches"),
+                               "samples": st.get("samples"),
+                               "session_mode": st.get("session_mode")})
+            except (OSError, json.JSONDecodeError):
+                pass
         detail["exit_code"] = rc
         if rc == 0:
             detail["decision"] = "passed"
@@ -2713,6 +3100,8 @@ class PipelineRunner:
         这种操作作废一次全量渲染缓存（与 `_vacuum_precheck_ok` 同一理由）。
         """
         detail: Dict[str, Any] = {"source": "presence_check.py"}
+        ident = self._observation_identity("presence")
+        detail["identity"] = ident
         script = SCRIPTS / "presence_check.py"
         html = self.source_dir / "index.html"
         if not script.exists() or not html.exists():
@@ -2720,6 +3109,20 @@ class PipelineRunner:
             self._record_presence(detail)
             print("  [PRESENCE] UNTESTED — 脚本或 HTML 不在位，本读数未执行（不得读成已验证）")
             return
+        prev = self.state.data.get("presence_check")
+        if (self._identity_matches(prev, ident)
+                and prev.get("verdict") in (gs.PASS, gs.NOT_APPLICABLE)
+                and isinstance(prev.get("lines"), list)):
+            reused = dict(prev)
+            reused["identity"] = ident
+            reused["reused"] = True
+            reused["reused_at"] = datetime.now().isoformat(timespec="seconds")
+            self._record_presence(reused)
+            print("  [PRESENCE] REUSE — 输入身份一致，复用既有读数（未重跑取数）")
+            for line in reused["lines"]:
+                print("  " + str(line))
+            return
+        import presence_check as pc
         try:
             r = subprocess.run(
                 [str(VENV_PYTHON), str(script), str(html), "--json"],
@@ -2740,9 +3143,11 @@ class PipelineRunner:
                        "untested": data.get("untested", []),
                        "blocks": [x.get("samples_blocks") for x in data.get("scenes", [])
                                   if x.get("dead_blocks")]})
+        detail["lines"] = pc.format_lines(data)
+        detail["browser_launches"] = data.get("browser_launches")
+        detail["sample_points"] = data.get("sample_points")
         self._record_presence(detail)
-        import presence_check as pc
-        for line in pc.format_lines(data):
+        for line in detail["lines"]:
             print("  " + line)
 
     def _record_vacuum_head(self, entry: Dict[str, Any]) -> None:
@@ -2764,7 +3169,10 @@ class PipelineRunner:
 
         指纹面：刻意不进 render 步输入——它不改渲染产物（与 _vacuum_precheck_ok 同理）。
         """
+        import content_vacuum_precheck as cv
         detail: Dict[str, Any] = {"source": "content_vacuum_precheck.py --heads"}
+        ident = self._observation_identity("vacuum_heads")
+        detail["identity"] = ident
         script = SCRIPTS / "content_vacuum_precheck.py"
         html = self.source_dir / "index.html"
         if not script.exists() or not html.exists():
@@ -2772,14 +3180,31 @@ class PipelineRunner:
             self._record_vacuum_head(detail)
             print("  [VACUUM-HEAD] UNTESTED — 脚本或 HTML 不在位，本读数未执行（不得读成已验证）")
             return
+        prev = self.state.data.get("vacuum_head_check")
+        if (self._identity_matches(prev, ident)
+                and prev.get("verdict") == "OBSERVED"
+                and isinstance(prev.get("data"), dict)
+                and prev["data"].get("status") == "OBSERVED"):
+            reused = dict(prev)
+            reused["identity"] = ident
+            reused["reused"] = True
+            reused["reused_at"] = datetime.now().isoformat(timespec="seconds")
+            self._record_vacuum_head(reused)
+            print("  [VACUUM-HEAD] REUSE — 输入身份一致，复用既有读数（未重跑场头采样）")
+            for line in cv.format_head_lines(reused["data"]):
+                print("  " + line)
+            return
         r = None
-        # 超时上限 900s：13 场 × 9 帧 = 117 次 Chrome 截图，实测空闲约 1 分钟、
-        # 与另一条线的全量渲染并发时超过 300s（旧上限在此判 UNTESTED，读数白丢）。
+        # 超时上限与 content_vacuum_precheck.SESSION_CAPTURE_TIMEOUT 单源（900s）：
+        # 13 场 × 9 帧 = 117 个场头采样点（单会话内多时刻；旧逐帧路径为 117 次启动），
+        # 实测空闲约 1 分钟、与另一条线的全量渲染并发时超过 300s（旧上限在此判
+        # UNTESTED，读数白丢）。
         try:
             r = subprocess.run(
                 [str(VENV_PYTHON), str(script), str(html), "--heads", "--json"],
                 cwd=str(SCRIPTS), env=self.env, capture_output=True,
-                text=True, encoding="utf-8", errors="replace", timeout=900)
+                text=True, encoding="utf-8", errors="replace",
+                timeout=cv.SESSION_CAPTURE_TIMEOUT)
             data = json.loads(r.stdout[r.stdout.index("{"):])
         except subprocess.TimeoutExpired:
             detail.update({"verdict": "UNTESTED",
@@ -2804,10 +3229,13 @@ class PipelineRunner:
                        "lowest": data.get("lowest", []),
                        "latest_rise": data.get("latest_rise", []),
                        "untested": data.get("untested", [])})
+        detail["data"] = data
+        detail["browser_launches"] = data.get("browser_launches")
+        detail["samples"] = data.get("samples")
+        detail["session_mode"] = data.get("session_mode")
         if data.get("reason"):
             detail["reason"] = data["reason"]
         self._record_vacuum_head(detail)
-        import content_vacuum_precheck as cv
         for line in cv.format_head_lines(data):
             print("  " + line)
 
@@ -2959,7 +3387,8 @@ class PipelineRunner:
              "--html", str(self.html_path),
              "--config", str(self.config_path)]
             + (["--accept-text-fit-untested"] if self.accept_text_fit_untested else [])
-            + (["--accept-bar-overflow-untested"] if self.accept_bar_overflow_untested else []),
+            + (["--accept-bar-overflow-untested"] if self.accept_bar_overflow_untested else [])
+            + (["--accept-cue-reveal-untested"] if self.accept_cue_reveal_untested else []),
             cwd=str(SCRIPTS),
             env=node_env,
             desc="instant preview"
@@ -3071,6 +3500,7 @@ class PipelineRunner:
             self.state.save()
 
         self.state.mark_started("render")
+        self.state.data.pop("render_retry", None)
 
         # ── 渲染前时长一致性预检（2026-08-23 复盘 🟢）：
         #    O(1) 拦截 HTML/config 时长分叉，防 timeline 静默回退直达全量渲染
@@ -3141,17 +3571,55 @@ class PipelineRunner:
             #    超预算需 --accept-over-render 显式放行（见 _render_budget_gate_ok）──
             if not self._render_budget_gate_ok():
                 return False
+            _metrics = self._render_metrics()
+            if isinstance(_metrics, dict):
+                _metrics["last_render_phases_seconds"] = {
+                    "external_render": 0.0, "pre_measurement": 0.0,
+                    "state_and_backup": 0.0, "recovery_wait": 0.0}
+                _metrics["last_pre_measurement"] = {}
+                try:
+                    self.state.save()
+                except Exception:  # noqa: BLE001
+                    pass
+            _pm_t0 = time.monotonic()
             # ── 空窗预判（2026-10-21 审计批）：把渲后 CONTENT VACUUM 判据前移，
             #    避免"注定失败的渲染"白付一次全量。三态与放行出口见方法 docstring。
             if not self._vacuum_precheck_ok():
+                self._record_render_phase("pre_measurement", time.monotonic() - _pm_t0)
                 return False
+            _pm_t1 = time.monotonic()
             # ── 内容在场读数（2026-11-06 架构收口①）：死块点名，永不阻断。
             #    空窗预判量"点亮行占比"，本读数量"该出现的内容到底有没有出现过"——
             #    _修订01 六维审计与终检全绿却 60 处内容不存在，缺的正是这一位点。
             self._presence_note()
+            _pm_t2 = time.monotonic()
             # ── 场头低占用读数（2026-11-11 复盘批）：深色底"场头只有标题"＝终检
             #    黑场-字幕重叠的同一形态，前移到渲染前；只读数不阻断。
             self._vacuum_head_note()
+            _pm_t3 = time.monotonic()
+            _pre_detail = {
+                "vacuum_precheck_seconds": round(_pm_t1 - _pm_t0, 3),
+                "presence_check_seconds": round(_pm_t2 - _pm_t1, 3),
+                "vacuum_head_seconds": round(_pm_t3 - _pm_t2, 3),
+            }
+            for _key, _skey in (("vacuum_precheck", "vacuum_precheck"),
+                                ("presence_check", "presence_check"),
+                                ("vacuum_head", "vacuum_head_check")):
+                _ent = self.state.data.get(_skey)
+                if isinstance(_ent, dict):
+                    _reused = bool(_ent.get("reused"))
+                    _pre_detail[_key + "_reused"] = _reused
+                    if _ent.get("browser_launches") is not None:
+                        _pre_detail[_key + "_browser_launches"] = (
+                            0 if _reused else _ent.get("browser_launches"))
+                    for _cnt in ("samples", "sample_points"):
+                        if _ent.get(_cnt) is not None:
+                            _pre_detail[_key + "_" + _cnt] = (
+                                0 if _reused else _ent.get(_cnt))
+                    if _ent.get("session_mode") is not None:
+                        _pre_detail[_key + "_session_mode"] = _ent.get("session_mode")
+            self._record_render_phase("pre_measurement", _pm_t3 - _pm_t0, detail=_pre_detail)
+            _sb_t0 = time.monotonic()
             # ── 渲染中断恢复（P1 整改，prefab 复盘根因5）：全量重渲前备份上一版
             #    render_raw——prefab 两次渲染中止于 87%/53% 后毫无恢复路径，只能
             #    从零再来。备份在手：新渲染失败/中断时可回退基线走 --quick-fix。
@@ -3161,50 +3629,104 @@ class PipelineRunner:
                 print(f"  Previous render backed up: {prev_backup.name} "
                       f"({prev_backup.stat().st_size / 1024 / 1024:.1f} MB)")
             print("  Rendering HyperFrames (this takes ~11 minutes)...")
-            # 旁路进度观察者（P2 优化项3）：CLI 无原生进度参数（--json 仅限 --batch），
-            # 只读轮询帧数目录打印心跳。总帧数 = video_duration × 25fps（与渲染命令 --fps 一致）。
-            # hyperframes 的 work-*/captured-frames 实测生成在 temp_dir（render_raw 同级），
-            # 兼顾 source_dir 兕底。观察者失败不影响渲染判定，整体可移除。
-            try:
-                _total_frames = int(round(float(self.config.get("video_duration", 0)) * 25))
-            except (TypeError, ValueError):
-                _total_frames = 0
-            watcher = _RenderProgressWatcher(
-                [self.temp_dir, self.source_dir], self.render_raw, _total_frames,
-                watchdog=self.render_rules.get("watchdog", {}))
-            # 成本度量：尝试次数在启动前计入（含失败/中断），耗时含 compile+probe
-            _metrics = self._render_metrics()
-            _metrics["full_render_attempts"] = int(_metrics.get("full_render_attempts", 0)) + 1
-            _metrics["delivery_round_attempts"] = int(_metrics.get("delivery_round_attempts", 0)) + 1
-            self.state.save()
-            _render_t0 = time.monotonic()
-            watcher.start()
-            try:
-                render_cmd = ["npx.cmd", "hyperframes", "render", "-o", str(self.render_raw), "--workers", "1", "--fps", "25", "--low-memory-mode", "--protocol-timeout", "600000"]
-                # 2026-08-07 GPU 栈病态规避：software 模式跳过探测浏览器（见 _setup_env 注释）
-                if self.env.get("PRODUCER_HEADLESS_SHELL_PATH"):
-                    render_cmd.append("--no-browser-gpu")
-                rc = self._run(
-                    render_cmd,
-                    cwd=str(self.source_dir),
-                    env=self.env,
-                    desc="HyperFrames render",
-                    attach_watchdog=watcher
-                )
-            finally:
-                watcher.stop()
-            _metrics = self._render_metrics()
-            _metrics["full_render_total_seconds"] = round(
-                float(_metrics.get("full_render_total_seconds", 0.0))
-                + (time.monotonic() - _render_t0), 1)
-            if watcher.stalled:
-                _metrics["watchdog_kills"] = int(_metrics.get("watchdog_kills", 0)) + 1
-            if watcher.deadline_exceeded:
-                # 与 watchdog_kills 分开计数：前者＝capture 未完成即空转（产物不可信），
-                # 后者＝收尾不退出（产物可能完整）。混记会让"误杀已完成渲染"的信号失真。
-                _metrics["watchdog_deadline_kills"] = int(
-                    _metrics.get("watchdog_deadline_kills", 0)) + 1
-            self.state.save()
+            self._record_render_phase("state_and_backup", time.monotonic() - _sb_t0)
+            _attempt = 0
+            _first_failure = None
+            _retry_records = []
+            rc = 0
+            watcher = None
+            while True:
+                _attempt += 1
+                # 旁路进度观察者（P2 优化项3）：CLI 无原生进度参数（--json 仅限 --batch），
+                # 只读轮询帧数目录打印心跳。总帧数 = video_duration × 25fps（与渲染命令 --fps 一致）。
+                # hyperframes 的 work-*/captured-frames 实测生成在 temp_dir（render_raw 同级），
+                # 兼顾 source_dir 兕底。观察者失败不影响渲染判定，整体可移除。
+                try:
+                    _total_frames = int(round(float(self.config.get("video_duration", 0)) * 25))
+                except (TypeError, ValueError):
+                    _total_frames = 0
+                watcher = _RenderProgressWatcher(
+                    [self.temp_dir, self.source_dir], self.render_raw, _total_frames,
+                    watchdog=self.render_rules.get("watchdog", {}))
+                # 成本度量：尝试次数在启动前计入（含失败/中断），耗时含 compile+probe
+                _metrics = self._render_metrics()
+                _metrics["full_render_attempts"] = int(_metrics.get("full_render_attempts", 0)) + 1
+                _metrics["delivery_round_attempts"] = int(_metrics.get("delivery_round_attempts", 0)) + 1
+                self.state.save()
+                _render_t0 = time.monotonic()
+                watcher.start()
+                try:
+                    render_cmd = ["npx.cmd", "hyperframes", "render", "-o", str(self.render_raw), "--workers", "1", "--fps", "25", "--low-memory-mode", "--protocol-timeout", "600000"]
+                    # 2026-08-07 GPU 栈病态规避：software 模式跳过探测浏览器（见 _setup_env 注释）
+                    if self.env.get("PRODUCER_HEADLESS_SHELL_PATH"):
+                        render_cmd.append("--no-browser-gpu")
+                    rc = self._run(
+                        render_cmd,
+                        cwd=str(self.source_dir),
+                        env=self.env,
+                        desc="HyperFrames render",
+                        attach_watchdog=watcher
+                    )
+                finally:
+                    watcher.stop()
+                _attempt_seconds = time.monotonic() - _render_t0
+                _metrics = self._render_metrics()
+                _metrics["full_render_total_seconds"] = round(
+                    float(_metrics.get("full_render_total_seconds", 0.0))
+                    + _attempt_seconds, 1)
+                self._record_render_phase("external_render", _attempt_seconds)
+                if watcher.stalled:
+                    _metrics = self._render_metrics()
+                    _metrics["watchdog_kills"] = int(_metrics.get("watchdog_kills", 0)) + 1
+                    self.state.save()
+                if watcher.deadline_exceeded:
+                    # 与 watchdog_kills 分开计数：前者＝capture 未完成即空转（产物不可信），
+                    # 后者＝收尾不退出（产物可能完整）。混记会让"误杀已完成渲染"的信号失真。
+                    _metrics = self._render_metrics()
+                    _metrics["watchdog_deadline_kills"] = int(
+                        _metrics.get("watchdog_deadline_kills", 0)) + 1
+                    self.state.save()
+                if rc == 0:
+                    break
+                classification = self._classify_render_failure(
+                    getattr(self, "last_log_path", None))
+                if _first_failure is None:
+                    _first_failure = {
+                        "attempt": _attempt, "exit_code": rc,
+                        "log_path": str(getattr(self, "last_log_path", "") or ""),
+                        **classification,
+                    }
+                if (classification.get("category") == "unsafe_port_page_not_started"
+                        and _attempt <= self._RENDER_PORT_RETRY_MAX
+                        and not watcher.stalled and not watcher.deadline_exceeded):
+                    wait_s = float(self._RENDER_PORT_RETRY_WAIT_SECONDS)
+                    print("  [RENDER-RETRY] 渲染入口端口失败（net::ERR_UNSAFE_PORT 且页面未开始工作）："
+                          f"原失败已保留（attempt {_attempt}，rc={rc}）；"
+                          f"{wait_s:g}s 后只重试渲染入口一次（不重做已有效观察）")
+                    if wait_s > 0:
+                        time.sleep(wait_s)
+                    self._record_render_phase("recovery_wait", wait_s)
+                    _retry_records.append({
+                        "attempt": _attempt + 1,
+                        "trigger": classification.get("reason"),
+                        "wait_seconds": wait_s,
+                    })
+                    continue
+                break
+            if _first_failure is not None:
+                self.state.data["render_retry"] = {
+                    "at": datetime.now().isoformat(timespec="seconds"),
+                    "category": _first_failure.get("category"),
+                    "original_failure": _first_failure,
+                    "max_retries": self._RENDER_PORT_RETRY_MAX,
+                    "retries_attempted": len(_retry_records),
+                    "recovered": rc == 0,
+                    "final_exit_code": rc,
+                    "records": _retry_records,
+                    "renderer_port_control": ("unsupported: hyperframes render file "
+                                               "server binds port=0 (no CLI/env control)"),
+                }
+                self.state.save()
             if rc != 0 and watcher.deadline_exceeded and self.render_raw.exists():
                 # 收尾超时是本页自己杀的：子进程已打印 100% 却不退出，产物已在盘上。
                 # 此时因"我们让它退出"而丢弃整次渲染＝把 09-25 修掉的误杀以另一形态
@@ -3712,7 +4234,8 @@ class PipelineRunner:
             # 旧文案一律报"尚未创建"，人据此会去补建或重跑全链，真实修法只是改名。
             from media_qa_gate import (find_mismatched_delivery_notes,
                                        format_notes_name_mismatch)
-            cands = find_mismatched_delivery_notes(notes)
+            cands = find_mismatched_delivery_notes(
+                notes, video_name=self.output_file.name, project_name=self.html_project)
             if cands:
                 return f"跳过（交付说明名称不符）: {format_notes_name_mismatch(notes, cands)}"
             return f"跳过（交付说明尚未创建）: {notes.name}"
@@ -3745,6 +4268,12 @@ class PipelineRunner:
         cmd = [str(VENV_PYTHON), "enhance_video_audio.py", "--config", str(self.config_path)]
         if self.quick_fix:
             cmd.append("--quick-fix")
+        # 2026-12-07 A1 交付恢复整改：本步只把合格媒体封存到受管候选位置，不写交付槽位。
+        # 槽位写入点仍是 enhance 的 `_commit_delivery_slot()`（唯一写入者），只是调用时机
+        # 移到本 runner 的 completion_report 末端——资格（必需终检 + 交付说明 + 报告审计）
+        # 成立之后。旧形制"先落槽再裁定"使纯文档类红项也要把成片搬出交付目录，用户只能
+        # 手工搬回并重跑媒体（2026-12-07 接手简报 §4/§11.3 实证的那次恢复）。
+        cmd.append("--stage-candidate")
 
         rc = self._run(cmd, cwd=str(SCRIPTS), desc="audio/subtitle post-processing")
         # 合并媒体质检结果（step7 落盘）→ pipeline_state，供完工报告追溯
@@ -3774,7 +4303,16 @@ class PipelineRunner:
         """
         from media_qa_gate import MediaQAGate, adjudicate
 
-        video_path, srt_path = self._delivery_paths()
+        # 终检量的是**实际被测对象**（2026-12-07 A1）：候选在位量候选，否则量已发布的槽位。
+        # 交付目标仍由 _delivery_paths() 单源持有，下面的路径一致性对撞照常执行——被测位置
+        # 可以不同，交付真相只能有一个。
+        video_path, _qa_stage = self._qualified_media()
+        srt_path = self._delivery_paths()[1]
+        if _qa_stage == "absent":
+            self._fail("postprocess",
+                       f"后处理未产出可终检的实物（候选与槽位都不在位）：{video_path}",
+                       VERIFY_FAILED)
+            return False
         _matches, _ = self._delivery_object_matches_output()
         if not _matches:
             self._fail("postprocess",
@@ -3829,14 +4367,38 @@ class PipelineRunner:
             }
             self.state.save()
         if not allowed:
-            self._quarantine_failed_slot(video_path, result)
+            if _qa_stage == "candidate":
+                # 候选件不住在交付目录，"无背书件占槽"这一暴露形态由结构消除（不是靠搬走）。
+                # 此处只留痕不搬家：搬进 _failed_qa 会让下一轮补齐资料后无件可发布，等于把
+                # "补文件即交付"的恢复场景换成一次重渲——那正是本批要消除的人工动作。
+                self.state.data["delivery_candidate"] = {
+                    "path": str(video_path), "stage": "candidate",
+                    "verdict": result.get("verdict"), "qa_identity": result.get("measured_artifact"),
+                    "reason": reason, "at": datetime.now().isoformat(timespec="seconds"),
+                    "publishable": False,
+                }
+                self.state.save()
+                print(f"  [CANDIDATE] 终检未过，候选件保留在 temp 但**不可发布**：{video_path.name}")
+            else:
+                self._quarantine_failed_slot(video_path, result)
             self._fail("postprocess", reason, VERIFY_FAILED)
             return False
+        # 终检通过即改写候选留痕：上一轮的 publishable=False 必须被本轮实测覆盖，否则
+        # 修好媒体的合法恢复轮会被自己的旧红项锁死（恢复链断在门禁自己手上）。
+        self.state.data["delivery_candidate"] = {
+            "path": str(video_path),
+            "stage": _qa_stage,
+            "verdict": result.get("verdict"),
+            "qa_identity": result.get("measured_artifact"),
+            "publishable": True,
+            "at": datetime.now().isoformat(timespec="seconds"),
+        }
+        self.state.save()
         if reason:
             print(f"  [MEDIA-QA] {reason}")
         return True
 
-    def _quarantine_failed_slot(self, video_path, result):
+    def _quarantine_failed_slot(self, video_path, result, extra=None):
         """终检 FAIL 时把**无交付背书**的槽位成片移入 temp 隔离区（2026-11-11 复盘批）。
 
         存在理由（三次实证）：`enhance_video_audio` 在其内部门禁通过后即落槽，而本
@@ -3852,6 +4414,12 @@ class PipelineRunner:
         （"没测成"不等于"片坏了"）；移动失败只告警，不改变终检裁定。
 
         指纹面：本方法住 pipeline_runner（不在任何步骤指纹面）⇒ 零缓存冲击。
+
+        处置力度（2026-12-04 复盘 P3 裁定，勿读成"命名类不再隔离"）：隔离保护的是
+        **"槽位件必须有登记背书"**，不是"这片子坏了"。命名类红项（缺交付说明 md）消除前，
+        槽位件同样无背书，与 2026-09-02 那批无音频裸片占槽是同一暴露形态 ⇒ **物理力度不因
+        判据类别分档**；分档的是**读数**——`extra["class"]` 把"命名类（补文件即可，不需重渲）"
+        与"成片本体有缺陷（须重做）"写进留痕，让读状态的人一眼看见代价差一个数量级。
         """
         path = Path(video_path)
         if not path.exists() or result.get("verdict") != "FAIL":
@@ -3880,6 +4448,8 @@ class PipelineRunner:
                  "verdict": result.get("verdict"),
                  "errors": result.get("errors", []),
                  "at": datetime.now().isoformat(timespec="seconds")}
+        if isinstance(extra, dict):
+            entry.update(extra)
         manifest = dest_dir / "_quarantine_manifest.json"
         try:
             prior = json.loads(manifest.read_text(encoding="utf-8")) \
@@ -3895,6 +4465,186 @@ class PipelineRunner:
         self.state.save()
         print(f"  [SLOT-QUARANTINE] 终检 FAIL 且无交付背书 → 已移入隔离区 {dest}"
               "（只移动不删除，还原见 _quarantine_manifest.json）")
+
+    def _quarantine_manifest_path(self):
+        return self.temp_dir / "_failed_qa" / "_quarantine_manifest.json"
+
+    @staticmethod
+    def _file_sha256(path):
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+    def _reconcile_slot_quarantine(self):
+        """隔离留痕 ↔ 槽位实物 ↔ 交付台账 三方对账，并核销陈旧 FAIL 留痕。
+
+        存在理由（2026-12-04 声学数据篇复盘 P3，全部一手实测）：18:54:01 成片被移入
+        `_failed_qa/` → ~18:55 红项根因（缺交付说明 md）消除 → 18:55:47 新一轮完工报告
+        六维全绿 → 18:55:56 台账登记 VALIDATED 且 sha256 与槽位件逐字一致。成片实际已回到
+        槽位（mtime 仍是 18:53:30 ⇒ 移回而非重渲），而 `pipeline_state.json` 仍记
+        `slot_quarantine.verdict = FAIL`、manifest 仍声称实物在隔离区。**同一份 state 里
+        并存"已交付"与"被隔离"两个互斥事实**，即单一权威源被破坏；`slot_quarantine` 的
+        消费者只有"读状态的人或智能体"（`generate_completion_report` /
+        `delivery_acceptance` / `media_qa_gate` 一律不读该键），所以误导的是人不是机器链。
+        回槽动作在流水线之外（槽位唯一写入者 `enhance_video_audio._commit_delivery_slot`
+        当轮没跑，postprocess 未重跑），工具此前对此一无所知。
+
+        射程边界（勿读成门禁）：本方法**只核销留痕，不搬文件、不阻断**。阻断面仍是
+        媒体终检与交付对象身份绑定；无背书件占槽仍由 `[ORPHAN-SLOT]` 只告警。
+        核销只在**三方都自证一致**时发生：实物在槽位 ＋ 隔离区该件已不在 ＋ 台账在册条目的
+        `sha256` 与实测逐字相等。任何一条不满足即点名并保持原留痕——"对不上账"不得读成"没账"，
+        更不得读成"已解除"。
+
+        返回 `(verdict, notes)`，verdict ∈ `_gate_status` 四态（裁定序 FAIL > UNTESTED > PASS）。
+        """
+        manifest = self._quarantine_manifest_path()
+        state_entry = self.state.data.get("slot_quarantine")
+        if not manifest.exists():
+            if isinstance(state_entry, dict):
+                return gs.UNTESTED, [
+                    f"state 记有隔离留痕（verdict={state_entry.get('verdict')}）但 manifest "
+                    f"不在盘：{manifest} —— 无从核对，不得读成已解除"]
+            return gs.NOT_APPLICABLE, ["从未隔离（manifest 不在盘，state 无 slot_quarantine）"]
+        try:
+            entries = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            return gs.UNTESTED, [
+                f"manifest 读不动（{type(exc).__name__}）：{manifest} —— 对不上账不等于没账"]
+        if not isinstance(entries, list):
+            return gs.UNTESTED, [
+                f"manifest 非列表形态（{type(entries).__name__}）：{manifest}"]
+        entries = [e for e in entries if isinstance(e, dict)]
+        # 留痕形制归一：已核销的记录，其**当前态**必须写在 `verdict` 上。旧形态只追加
+        # `released` 块而 `verdict` 停在 FAIL——读状态的人/智能体第一眼看的就是 verdict，
+        # 于是"已交付 VALIDATED"与"被隔离 FAIL"仍并存，即本批要治的那个形态本身。
+        # 原判据类别移入 `quarantine_verdict` 保留历史，不丢证据。
+        normalized = False
+        for e in entries:
+            if e.get("released") and e.get("verdict") != "RELEASED":
+                e["quarantine_verdict"] = e.get("verdict")
+                e["verdict"] = "RELEASED"
+                normalized = True
+        if normalized:
+            try:
+                atomic_write_json(manifest, entries)
+            except OSError as exc:
+                return gs.UNTESTED, [
+                    f"留痕形制归一未能落盘（{type(exc).__name__}）：{manifest}"]
+        unresolved = [e for e in entries if not e.get("released")]
+        if not unresolved:
+            # manifest 已全部核销、state 仍停在 FAIL：陈旧投影按 manifest 回写
+            latest = entries[-1] if entries else None
+            if isinstance(latest, dict) and latest != state_entry:
+                self.state.data["slot_quarantine"] = latest
+                self.state.save()
+                return gs.PASS, [
+                    f"manifest 无未解除记录，state 的 {state_entry.get('verdict') if isinstance(state_entry, dict) else '空'}"
+                    " 留痕已按 manifest 回写（陈旧投影不再与已交付并存）"]
+            return gs.NOT_APPLICABLE, ["无未解除的隔离记录"]
+
+        notes = []
+        verdicts = []
+        changed = False
+        for e in unresolved:
+            slot = Path(str(e.get("from") or ""))
+            held = Path(str(e.get("to") or ""))
+            at = e.get("at", "时间未知")
+            if not str(e.get("from")) or not str(e.get("to")):
+                verdicts.append(gs.UNTESTED)
+                notes.append(f"隔离记录缺 from/to（at={at}）——实物落点无从核对")
+                continue
+            if slot.exists() and held.exists():
+                verdicts.append(gs.FAIL)
+                notes.append(
+                    f"槽位与隔离区两侧并存同一成片（at={at}）："
+                    f"{slot.stat().st_size}B 在槽 / {held.stat().st_size}B 在隔离区 "
+                    "—— 两份不猜哪份真，须人裁定")
+                continue
+            if not slot.exists() and not held.exists():
+                verdicts.append(gs.FAIL)
+                notes.append(f"隔离记录指向的两个落点都无实物（at={at}）：{slot} ／ {held} "
+                             "—— 既未回槽也不在隔离区")
+                continue
+            if not slot.exists():
+                verdicts.append(gs.NOT_APPLICABLE)
+                notes.append(f"仍在隔离区（at={at}）：{held.name} —— 留痕与实物一致，无需核销")
+                continue
+            try:
+                sha = self._file_sha256(slot)
+                size = slot.stat().st_size
+            except OSError as exc:
+                verdicts.append(gs.UNTESTED)
+                notes.append(f"回槽件取不到 sha256（{type(exc).__name__}）：{slot} —— 不核销")
+                continue
+            reg = self._registry_entry(slot.name)
+            if reg is None:
+                verdicts.append(gs.FAIL)
+                notes.append(
+                    f"实物已回槽但台账无在册条目（at={at}）：{slot.name} {size}B "
+                    "—— 无背书件占槽即 [ORPHAN-SLOT] 原形态，不得核销")
+                continue
+            if not reg.get("sha256") or reg.get("sha256") != sha:
+                verdicts.append(gs.FAIL)
+                notes.append(
+                    f"回槽件与台账 sha256 不符（at={at}）：实测 {str(sha)[:12]}… vs 台账 "
+                    f"{str(reg.get('sha256'))[:12]}… —— 身份失配不得读成已解除")
+                continue
+            e["quarantine_verdict"] = e.get("verdict")
+            e["verdict"] = "RELEASED"
+            e["released"] = {
+                "at": datetime.now().isoformat(timespec="seconds"),
+                "by": "pipeline_runner._reconcile_slot_quarantine",
+                "sha256": sha,
+                "bytes": size,
+                "bytes_declared_at_quarantine": e.get("bytes"),
+                "registry_delivered_at": reg.get("delivered_at"),
+            }
+            changed = True
+            verdicts.append(gs.PASS)
+            notes.append(f"已核销：{slot.name} 实物回槽且与台账 sha256 逐字一致"
+                         f"（隔离于 {at}；回槽动作在流水线之外，本记录只核销留痕）")
+
+        overall = (gs.FAIL if gs.FAIL in verdicts
+                   else gs.UNTESTED if gs.UNTESTED in verdicts
+                   else gs.PASS if gs.PASS in verdicts else gs.NOT_APPLICABLE)
+        if changed:
+            try:
+                atomic_write_json(manifest, entries)
+            except OSError as exc:
+                return gs.UNTESTED, notes + [
+                    f"核销未能落盘（{type(exc).__name__}）：{manifest} —— manifest 仍称实物在隔离区"]
+        latest = entries[-1] if entries else None
+        if isinstance(latest, dict) and latest != state_entry:
+            self.state.data["slot_quarantine"] = latest
+            self.state.save()
+        return overall, notes
+
+    def release_quarantine(self):
+        """CLI `--release-quarantine`：把对账作为可显式触发的动作暴露出来。
+
+        存在理由：本轮作者是在 96 秒窗口里手工把成片 `mv` 回槽位的（流水线内没有任何
+        解除入口），于是"实物在槽、留痕说在隔离区"的矛盾被永久留在 state 里。**补自动回写
+        不成立**（回槽执行人与动作均未证，且槽位写入权按常设裁定只属成功链末端），
+        本入口做的是"解除留痕"而非"解除隔离"——文件一律不动。
+        退出码：PASS/NOT_APPLICABLE → 0，FAIL → 1，UNTESTED → 2（本仓 2 专表未测）。
+        """
+        print("[SLOT-RECONCILE] 隔离留痕 ↔ 槽位实物 ↔ 交付台账 三方对账（只核销留痕，不搬文件）")
+        lock = PipelineLock(self.temp_dir, rules=_load_delivery_gate_rules(),
+                            config_name=self.config_path.name,
+                            step_provider=lambda: "release_quarantine")
+        acquired, held = lock.acquire()
+        if not acquired:
+            print(f"BLOCKED: 核销未执行，项目锁由 pid={held.get('pid')} "
+                  f"step={held.get('step')} 持有；请待该运行结束后重试")
+            return 1
+        try:
+            self.state = PipelineState(self.temp_dir / "pipeline_state.json")
+            verdict, notes = self._reconcile_slot_quarantine()
+            for n in notes:
+                print(f"  [{verdict}] {n}")
+            print(f"[SLOT-RECONCILE] verdict={verdict}")
+            return {gs.PASS: 0, gs.NOT_APPLICABLE: 0, gs.FAIL: 1}.get(verdict, 2)
+        finally:
+            lock.release()
+
 
     def step_delivery(self):
         """交付验收与清理审计（最终交付关卡）。
@@ -3935,7 +4685,12 @@ class PipelineRunner:
                 error_code=OUTPUT_MISSING)
             print(f"  BLOCKED: 交付校验对象与本轮产物不一致：{video_path} != {self.output_file}")
             return False
-        checks = [("视频", video_path)]
+        # 校验对象是**实际被测媒体**（2026-12-18 A1 第4批）：A1 后槽位只在资格成立后由
+        # completion_report 发布，delivery 跑在发布之前、槽位为空；与 _final_media_qa 同源
+        # 改量候选/已发布槽位，absent 由下面的在位检查 fail-closed。
+        # 交付目标仍由 _delivery_paths() 单源持有，上面的路径一致性对撞照常执行。
+        checked_video, _video_stage = self._qualified_media()
+        checks = [("视频", checked_video)]
         if self.tts_enabled:
             checks.append(("字幕", srt_path))
         else:
@@ -3954,7 +4709,7 @@ class PipelineRunner:
                                    error_code=OUTPUT_MISSING)
             return False
 
-        print(f"  成果视频: {video_path} ({video_path.stat().st_size / 1024 / 1024:.1f} MB)")
+        print(f"  成果视频: {checked_video} ({checked_video.stat().st_size / 1024 / 1024:.1f} MB)")
         if self.tts_enabled:
             print(f"  成果字幕: {srt_path} ({srt_path.stat().st_size} bytes)")
 
@@ -4026,8 +4781,31 @@ class PipelineRunner:
             self.state.save()
             print("  [AUDIT] stale forced_run marker cleared before audit")
 
+    # 隔离留痕里单条证据的字符上限（判据对象＝"读一次误报的成本"，非观感）。
+    QUARANTINE_EVIDENCE_MAX = 240
+
+    @classmethod
+    def _brief_evidence(cls, value, report_path):
+        """把审计证据压成可一眼读完的片段，全文留在完工报告里（唯一权威源）。"""
+        text = str(value)
+        if len(text) <= cls.QUARANTINE_EVIDENCE_MAX:
+            return text
+        return (f"{text[:cls.QUARANTINE_EVIDENCE_MAX]}…（证据全文 {len(text)} 字符，"
+                f"见 {Path(report_path).name}）")
+
     def _quarantine_failed_completion_report(self, video_path, report_path,
-                                             reasons=None):
+                                             reasons=None, staged=False):
+        """报告红项的留痕（2026-12-07 A1 起分两种落点）。
+
+        `staged=True`＝被测对象还在受管候选位、交付槽位从未被本轮写过：此时**不搬文件**，
+        只写 state 留痕。候选位不住在成果目录，"无背书件占槽"这一暴露形态由结构消除；
+        把候选搬进 `_failed_qa/` 反而让下一轮补齐资料后无件可发布，等于把"补一份说明即可
+        交付"换成一次重渲——那正是本批要消除的人工动作。2026-12-04 P3 那条"物理力度不因
+        判据类别分档"裁的是**槽位件**必须有登记背书，与候选位不是同一威胁面，故不构成
+        违反；分档保留在**读数**上（classification/class 仍写进留痕）。
+
+        `staged=False`（槽位已有实物：standalone 跑法或历史轮产物）逐字沿用旧处置。
+        """
         if reasons is None:
             usable, technical_reasons = acceptance.technical_evidence_usable(
                 report_path=report_path,
@@ -4044,6 +4822,7 @@ class PipelineRunner:
             data = json.loads(Path(report_path).read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError):
             data = None
+        failing_dims = []
         if isinstance(data, dict):
             summary = data.get("validation_summary")
             failed = summary.get("failed_checks") if isinstance(summary, dict) else None
@@ -4056,18 +4835,84 @@ class PipelineRunner:
                 errors.append("六维技术审计未通过")
                 dimensions = audit.get("dimensions")
                 if isinstance(dimensions, dict):
+                    failing_dims = [name for name, item in dimensions.items()
+                                    if isinstance(item, dict) and item.get("passed") is False]
+                    # 证据截断（2026-12-04 复盘 P3）：旧写法把失败维的 evidence 整段拼进
+                    # errors，第 6 维那条实测 3295 字符（内容＝`成果文件/交付说明_*.md`
+                    # 全量枚举，现读 113 个命中，串长随项目数**线性增长**）。同一事实的
+                    # 权威源是完工报告文件本身；这里只留够定位的片段＋指针，不复制整段。
                     errors.extend(
-                        f"{name}: {item.get('evidence', 'failed')}"
+                        f"{name}: {self._brief_evidence(item.get('evidence', 'failed'), report_path)}"
                         for name, item in dimensions.items()
                         if isinstance(item, dict) and item.get("passed") is False
                     )
+        classification = None
+        if failing_dims:
+            classification = {
+                "class": ("delivery_notes"
+                          if all(d == audit_contract.DELIVERY_NOTES_CONSISTENCY
+                                 for d in failing_dims) else "film"),
+                "failing_dimensions": sorted(failing_dims),
+            }
+        if staged:
+            # 不搬文件，只把红项归因写进 state：读状态的人看见的是"资格未成立"，
+            # 不是"片子被隔离"。publishable 由媒体终检单独持有，报告侧红项不改它
+            # （否则"补一份说明"这一合法恢复会被自己的留痕永久锁住）。
+            _prev = self.state.data.get("delivery_candidate")
+            _rec = _prev if isinstance(_prev, dict) else {"path": str(video_path)}
+            _rec.update({"stage": "candidate", "publishable": _prev.get("publishable")
+                         if isinstance(_prev, dict) else True,
+                         "report_verdict": "FAIL",
+                         "report_errors": [str(e)[:160] for e in errors[:6]],
+                         "classification": classification,
+                         "at": datetime.now().isoformat(timespec="seconds")})
+            self.state.data["delivery_candidate"] = _rec
+            self.state.save()
+            print(f"  [CANDIDATE] 资格未成立（class={(classification or {}).get('class', '未分类')}），"
+                  f"候选件留在受管位、**未发布也未搬走**：{Path(video_path).name} —— "
+                  "补齐资料后单跑 --step completion_report 即可走完发布与登记（零重渲、零人工搬片）")
+            return
         self._quarantine_failed_slot(
-            video_path, {"verdict": "FAIL", "errors": errors}
+            video_path, {"verdict": "FAIL", "errors": errors}, extra=classification
         )
 
+    def _merge_final_state(self):
+        """收尾状态归并（首次登记／缓存出口／恢复轮三条路径共用，2026-12-07 A1）。
+
+        存在理由：旧实现只在 completion_report 的成功分支跑一次对账，且排在交付登记
+        **之前**——首次交付时台账必无条目，对账只能落"实物已回槽但台账无在册条目……不得
+        核销"分支；登记之后没有任何位点再归并，于是同一份 state 同时留着 VALIDATED 与
+        `slot_quarantine.verdict=FAIL`（2026-12-04 复盘 P3 的形态）。缓存出口更是三条
+        都不跑，矛盾状态被缓存永久保留。本方法把"对账 + 陈旧投影回写"收敛为一个可重复
+        调用的收尾动作：只重试必要收尾，不重做媒体、不重复搬移、不覆盖旧交付，也不绕过
+        PipelineLock（持锁由 run/CLI 入口负责）。
+        """
+        try:
+            verdict, notes = self._reconcile_slot_quarantine()
+        except OSError as exc:                   # 对账自身取数失败不得伪装成"没问题"
+            verdict, notes = gs.UNTESTED, [f"对账取数异常：{type(exc).__name__}: {exc}"]
+        if verdict != gs.NOT_APPLICABLE:
+            for note in notes:
+                print(f"  [SLOT-RECONCILE] {verdict} {note}")
+        return verdict, notes
+
     def step_completion_report(self):
-        """执行六维技术审计、登记交付事实，再按模式投影四轴验收状态。"""
+        """资格成立后才发布：审计同一候选成立 → 发布 → 身份复验 → 登记 → 状态归并。
+
+        2026-12-07 A1 交付恢复整改重排（原问题与实证住接手简报 §4/§11.3）。旧形制是
+        "后处理落槽 → 终检/审计 → 红项即把成片搬进 `_failed_qa/`"，于是**缺一份交付说明
+        md 也要人工搬回合格视频并重跑媒体**；且对账排在登记之前，首次交付必然对不上账。
+        现：
+          · 后处理只封存候选（enhance `--stage-candidate`），本步量的是**同一被测候选件**；
+          · 必需终检、交付说明检查、六维审计全部针对该候选成立后，才由 `enhance
+            ._commit_delivery_slot()`（槽位唯一写入者）发布到 config 声明的交付目标；
+          · 发布前后核对同一实物（字节 + sha256 逐字相等），随后才把报告的交付路径改挂到
+            槽位，并保留 `measured_from` 与 `publication`（测量来源与发布依据）；
+          · 登记/收尾失败即撤销本轮发布，槽位不留无背书件；
+          · 缓存出口同样执行状态归并，不再把矛盾留痕冻结在缓存里。
+        """
         if self._can_skip("completion_report"):
+            self._merge_final_state()
             _status, satisfied, reasons = self._project_acceptance()
             if not satisfied:
                 for reason in reasons:
@@ -4077,7 +4922,8 @@ class PipelineRunner:
 
         self.state.mark_started("completion_report")
 
-        video_path, srt_path = self._delivery_paths()
+        video_path, srt_path = self._delivery_paths()      # config 声明的交付目标
+        measured, stage = self._qualified_media()          # 实际被测位置
         report_out = self.temp_dir / "completion_report.json"
         if report_out.exists():
             archived = report_out.with_name(
@@ -4094,6 +4940,15 @@ class PipelineRunner:
                        "（拒绝在错误对象上生成完工报告/登记交付）",
                        VERIFY_FAILED)
             return False
+        if stage == "absent":
+            self._project_acceptance()
+            self._fail("completion_report",
+                       f"无合格媒体可出具交付报告：候选 {measured} 与槽位 {video_path} 均不在位"
+                       "——先跑 postprocess 封存候选，不得对不存在的对象出 PASS",
+                       VERIFY_FAILED)
+            return False
+        if stage == "candidate":
+            print(f"  [CANDIDATE] 被测对象为受管候选件（交付槽位尚未写入）：{measured}")
         self._clear_stale_force_marker()
         try:
             print(f"  [DELIVERY-NOTES] {self._sync_subtitle_source_section()}")
@@ -4101,16 +4956,20 @@ class PipelineRunner:
             print(f"  WARNING: 交付说明节写入失败（--audit 一致性维会判 FAIL）: {e}")
         cmd = [str(VENV_PYTHON), "generate_completion_report.py",
                "--project-name", self.html_project,
-               "--video-file", str(video_path),
+               "--video-file", str(measured),
+               # 被测位置与交付目标分列（2026-12-07 A1）：命名/台账类判据按目标推导，
+               # 测量按被测件。不传 target 时报告逐字沿用旧行为（standalone 跑法）。
+               "--delivery-target", str(video_path),
                "--state-file", str(self.state.path),
                "--output-file", str(report_out),
                "--audit", "--config-file", str(self.config_path)]
         if self.tts_enabled:
             cmd.extend(["--subtitle-file", str(srt_path)])
         rc = self._run(cmd, cwd=str(SCRIPTS), desc="completion report")
+        _staged = stage == "candidate"
         if rc != 0:
             self._quarantine_failed_completion_report(
-                video_path, report_out, ["完工报告命令失败"]
+                measured, report_out, ["完工报告命令失败"], staged=_staged
             )
             self._project_acceptance()
             self._fail("completion_report", "Completion report validation/audit FAILED (see report)",
@@ -4124,7 +4983,7 @@ class PipelineRunner:
             report_data = {}
         rep_status = report_data.get("status", "") if isinstance(report_data, dict) else ""
         if rep_status not in acceptance.REPORT_PASS_STATES:
-            self._quarantine_failed_completion_report(video_path, report_out)
+            self._quarantine_failed_completion_report(measured, report_out, staged=_staged)
             self._project_acceptance()
             self._fail("completion_report",
                        f"完工报告状态无法授予交付身份：{rep_status!r}",
@@ -4132,24 +4991,60 @@ class PipelineRunner:
             return False
         usable, technical_reasons = acceptance.technical_evidence_usable(
             report_path=report_out,
-            video_file=video_path,
+            video_file=measured,
             project=self.html_project,
             root=ROOT,
         )
         if not usable:
             self._quarantine_failed_completion_report(
-                video_path, report_out, technical_reasons
+                measured, report_out, technical_reasons, staged=_staged
             )
             self._project_acceptance()
             self._fail("completion_report",
                        "完工报告技术证据不可用：" + "; ".join(technical_reasons),
                        VERIFY_FAILED)
             return False
+        # ── 资格成立：此刻才允许正式发布 ──
+        published_now = False
+        if stage == "candidate":
+            ok, publication, why = self._publish_delivery_candidate()
+            if not ok:
+                self._project_acceptance()
+                self._fail("completion_report",
+                           f"资格成立但发布未成功，本轮不产生交付：{why}",
+                           VERIFY_FAILED)
+                return False
+            published_now = True
+            video_path = Path(publication["output"])
+            rebound, rebind_why = self._rebind_report_to_slot(report_out, publication)
+            if not rebound:
+                self._retract_published_slot(video_path, self._staged_media())
+                self._project_acceptance()
+                self._fail("completion_report",
+                           f"发布后交付路径复验未过（已撤销发布，槽位不留无背书件）：{rebind_why}",
+                           VERIFY_FAILED)
+                return False
+            usable, technical_reasons = acceptance.technical_evidence_usable(
+                report_path=report_out,
+                video_file=video_path,
+                project=self.html_project,
+                root=ROOT,
+            )
+            if not usable:
+                self._retract_published_slot(video_path, self._staged_media())
+                self._project_acceptance()
+                self._fail("completion_report",
+                           "发布后技术证据复核未过（已撤销发布）：" + "; ".join(technical_reasons),
+                           VERIFY_FAILED)
+                return False
         try:
             entry = self._record_delivery(video_path,
                                           srt_path if srt_path.exists() else None,
                                           rep_status)
         except (OSError, RuntimeError) as exc:
+            if published_now:
+                self._retract_published_slot(video_path, self._staged_media())
+                print("  [PUBLISH] 台账未写成的本轮发布已撤销（槽位不留无背书件）")
             self._project_acceptance()
             self._fail("completion_report",
                        f"交付登记写入失败，拒绝宣称本轮已交付：{exc}",
@@ -4158,6 +5053,9 @@ class PipelineRunner:
         print(f"  [REGISTRY] 交付登记已写入 {DELIVERY_REGISTRY.name}: "
               f"{entry['video']} "
               f"({entry['duration_seconds']}s, {entry['bytes']} bytes)")
+        # 状态归并放在登记**之后**（2026-12-07 A1）：首次交付的台账条目是本轮写出来的，
+        # 对账早于登记就必然读成"无在册条目"，把 VALIDATED 与隔离留痕并存的状态留住。
+        self._merge_final_state()
         _metrics = self._render_metrics()
         if int(_metrics.get("delivery_round_attempts", 0) or 0) != 0:
             _metrics["delivery_round_attempts"] = 0
@@ -4366,6 +5264,11 @@ Examples:
                         help="Run from a specific step")
     parser.add_argument("--status", action="store_true",
                         help="Show current pipeline state and exit")
+    parser.add_argument("--release-quarantine", action="store_true",
+                        help="隔离留痕三方对账（隔离区 manifest ↔ 槽位实物 ↔ 交付台账），"
+                             "核对一致即核销陈旧 FAIL 留痕并退出；**只改留痕，绝不搬文件**。"
+                             "退出码 0=已核销/无对象，1=对不上账（两份并存、无背书占槽、"
+                             "sha256 失配），2=无从核对")
     parser.add_argument("--force", action="store_true",
                         help="Re-run all steps AND bypass hard gates (emergency use). "
                              "For clean verification runs use --fresh instead.")
@@ -4466,6 +5369,14 @@ Examples:
                              "text-fit gate — that gate has its own "
                              "--accept-text-fit-untested.")
 
+    parser.add_argument("--accept-cue-reveal-untested", dest="accept_cue_reveal_untested",
+                        action="store_true",
+                        help="Explicitly proceed when the preview-stage CUE reveal timing gate "
+                             "could not complete its measurement (UNTESTED). The decision is "
+                             "recorded in temp/_cue_reveal_sync_check.json; if that record cannot "
+                             "be written the preview still fails. A measured timing violation "
+                             "(FAIL) is never accepted by this flag.")
+
     parser.add_argument("--accept-pause-untested", dest="accept_pause_untested",
                         action="store_true",
                         help="Explicitly proceed when the pre-render intra-sentence pause "
@@ -4479,6 +5390,15 @@ Examples:
                              "phrase or declaring pause_marks.")
 
     args = parser.parse_args()
+    if args.release_quarantine:
+        conflicts = [flag for flag, value in (
+            ("--force", args.force), ("--fresh", args.fresh),
+            ("--take-over-lock", args.take_over_lock), ("--sdl", args.sdl),
+            ("--status", args.status), ("--resume", args.resume),
+            ("--step", args.step), ("--quick-fix", args.quick_fix),
+        ) if value]
+        if conflicts:
+            parser.error("--release-quarantine 不能与 " + ", ".join(conflicts) + " 同用")
 
     # ── SDL 统一入口：意图 → 编译 → 流水线 → 交付 ──
     if args.sdl:
@@ -4512,6 +5432,9 @@ Examples:
             engine = cfg.get("engine", "hyperframes")
         else:
             engine = "hyperframes"
+
+    if args.release_quarantine and engine != "hyperframes":
+        parser.error("--release-quarantine 仅支持 hyperframes 项目")
 
     # Route to OpenMontage runner if engine is openmontage
     if engine == "openmontage":
@@ -4571,6 +5494,7 @@ Examples:
             accept_render_env=args.accept_render_env,
             accept_text_fit_untested=args.accept_text_fit_untested,
             accept_bar_overflow_untested=args.accept_bar_overflow_untested,
+            accept_cue_reveal_untested=args.accept_cue_reveal_untested,
             accept_pause_untested=args.accept_pause_untested,
             acceptance_mode=args.acceptance_mode,
             governance_evidence_dir=args.governance_evidence_dir,
@@ -4583,6 +5507,9 @@ Examples:
     if args.status:
         runner.state.print_status()
         return
+
+    if args.release_quarantine:
+        sys.exit(runner.release_quarantine())
 
     start_from = None
     if args.step:

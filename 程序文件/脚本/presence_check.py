@@ -290,17 +290,24 @@ def build_probe(html_src: Path, work: Path, wins: Dict[str, Any]) -> Path:
     return probe
 
 
-def probe_rows(chrome: Path, probe: Path) -> List[Dict[str, Any]]:
+def probe_rows(chrome: Path, probe: Path, size) -> List[Dict[str, Any]]:
     """Chrome 取数腿（每支项目一次调用；用 --dump-dom 让页内自己遍历各场）。
 
     不用 CDP `Page.navigate`：实测在全新 tab 上 navigate 一律 `net::ERR_ABORTED`、DOM 为空。
     用例侧桩掉的正是本函数——桩它即可在 CI（无 Chrome）上取证判据。
+    `size` 必填：视口与画布不符时页内几何（getBoundingClientRect）即非成片几何
+    （2026-12-04 复盘 P2，与 content_vacuum_precheck 同源）。
     """
     cmd = [str(chrome), "--headless=new", "--disable-gpu", "--no-sandbox",
-           f"--user-data-dir={probe.parent / 'profile'}", "--window-size=1920,1080",
+           f"--user-data-dir={probe.parent / 'profile'}",
+           f"--window-size={size[0]},{size[1]}",
            "--virtual-time-budget=20000", "--dump-dom", probe.as_uri()]
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=180)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=180)
+    except subprocess.TimeoutExpired:
+        return [{"error": "chrome-timeout（180s 未回传 DOM，视口 "
+                          f"{size[0]}x{size[1]}）"}]
     m = re.search(r"###PRESENCE###(\{.*?\})###END###", r.stdout or "", re.S)
     if not m:
         return [{"error": "probe-no-marker"}]
@@ -319,14 +326,24 @@ def measure(html_src: Path, work: Optional[Path] = None) -> Dict[str, Any]:
         return {"status": gs.UNTESTED, "scenes": [], "total": 0, "absent": 0,
                 "dead_blocks": 0,
                 "untested": ["no-t-block-or-data-duration（无声明＝没有窗口坐标系可 seek）"]}
+    vw, vh, vsrc = cvp.viewport_for(html_src)
+    if not cvp.viewport_confirmed(vsrc):
+        return {"status": gs.UNTESTED, "scenes": [], "total": 0, "absent": 0,
+                "dead_blocks": 0, "html": str(html_src),
+                "untested": [f"viewport-unconfirmed：画布尺寸未确认（{vsrc}），"
+                             "不得产出可信在场读数"]}
     tmp = work or Path(tempfile.mkdtemp(prefix="presence_"))
     try:
         chrome = cvp.find_chrome()
     except Exception as e:  # noqa: BLE001
         return {"status": gs.UNTESTED, "scenes": [], "total": 0, "absent": 0,
                 "dead_blocks": 0, "untested": ["chrome-not-found: %s" % str(e)[:60]]}
-    res = adjudicate(probe_rows(chrome, build_probe(html_src, tmp, wins)))
+    res = adjudicate(probe_rows(chrome, build_probe(html_src, tmp, wins),
+                                (vw, vh)))
     res["html"] = str(html_src)
+    res["browser_launches"] = 1
+    res["sample_points"] = sum(int(s.get("samples") or 0)
+                               for s in (res.get("scenes") or []))
     return res
 
 

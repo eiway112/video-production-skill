@@ -227,6 +227,43 @@ def validate_managed_name(value, field: str, source: str = ""):
     return s
 
 
+DELIVERY_CANDIDATE_SUBDIR = "_delivery_candidate"
+# 两份收尾登记的文件名单源（2026-12-07 A1 整改收敛）：封存登记由
+# enhance_video_audio._record_delivery_commit 写、完工报告按名读；发布登记由
+# pipeline_runner._publish_delivery_candidate 写、交付/审计侧按名读。此前报告与
+# enhance 各写一份字面量，改名必失配（A06 同族的"名称双源"形态）。
+DELIVERY_COMMIT_MARKER = "_delivery_slot_committed.json"
+DELIVERY_PUBLICATION_MARKER = "_delivery_published.json"
+
+
+def delivery_candidate_dir(temp_dir):
+    """合格媒体的受管候选位置（封存处）——唯一派生点。
+
+    存在理由（2026-12-07 A1 交付恢复整改）：后处理一落槽，其后的终检/审计红项就把
+    合格片移走，用户只能手工搬回。修复取向不是"少移"，而是**把正式发布放到资格成立
+    之后**——后处理末端只封存候选，交付槽位由 `pipeline_runner` 在必需终检、交付说明
+    检查与报告审计全部对同一候选成立后才写。本函数是候选落点的单源：跑在
+    `enhance_video_audio` 与 `pipeline_runner` 两处，任何一处自造路径即分叉。
+
+    命名与槽位同名（`paths.video_name`），是为了让交付说明/台账/审计第 6 维的
+    stem 推导（`delivery_notes_candidates` 等）在候选态与槽位态给出同一答案——
+    否则"补一份说明再跑"会因为名字口径不同而重新点名错名文件。
+    """
+    return Path(temp_dir) / DELIVERY_CANDIDATE_SUBDIR
+
+
+def delivery_candidate_path(temp_dir, video_name):
+    """候选件完整路径（文件名取交付目标名，见 delivery_candidate_dir）。
+
+    文件名必须单段：候选目录住在受管临时区内，带路径的 `paths.video_name` 会在这里
+    造出第二层嵌套（与 validate_managed_name 防的是同一形态，只是对象是文件名）。
+    """
+    name = str(video_name or "").strip()
+    if not name or "/" in name or "\\" in name or Path(name).is_absolute():
+        raise RuntimeError(f"候选件名必须是单段文件名，收到 {video_name!r}")
+    return delivery_candidate_dir(temp_dir) / name
+
+
 def resolve_delivery_names(config, html_project):
     """交付文件名唯一推导点：返回 (video_name, subtitle_name)。
 

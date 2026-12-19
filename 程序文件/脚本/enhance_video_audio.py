@@ -41,8 +41,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 from _gsap_time_utils import parse_t_block, resolve_line_time, resolve_script_times, parse_scene_map
 from _narration_lint import scan_srt_file as _lint_scan_srt, format_findings as _lint_format
 from _script_env import (ROOT as WF_ROOT, HTML_BASE as WF_HTML_BASE,
-                         DEFAULT_TTS_ENGINE,
-                         resolve_delivery_names, validate_managed_name)
+                         DEFAULT_TTS_ENGINE, DELIVERY_COMMIT_MARKER,
+                         delivery_candidate_path, resolve_delivery_names,
+                         validate_managed_name)
 from script_interface import atomic_write_json
 from media_qa_gate import inspect_frame_content
 import _forced_align as _fa  # 叶子模块（faster_whisper 仅在 load 时导入）；版本面消费 MODEL_SIZE
@@ -2795,11 +2796,12 @@ def step3_merge_all(video_path, temp_dir):
     return True
 
 
-DELIVERY_COMMIT_MARKER = "_delivery_slot_committed.json"
+# 标记名单源住 _script_env（2026-12-07 收敛）：本模块按 import 名继续对外可见，
+# 消费者 `enhance_video_audio.DELIVERY_COMMIT_MARKER` 不变。
 
 
-def _record_delivery_commit(output_path, temp_dir):
-    """落槽动作时刻登记（2026-10-02）：给"产物-状态一致性"一个非代理量的基准。
+def _record_delivery_commit(output_path, temp_dir, stage="slot"):
+    """封存/落槽动作时刻登记（2026-10-02；2026-12-07 补 stage 面）。
 
     存在理由：完工报告旧判据拿成片 mtime 去比 `state.postprocess.completed`，而落槽之后
     父进程还要跑终检（抽帧 + ASR 对齐）才 mark_completed——该耗时与成片新旧无关，却被算进
@@ -2810,19 +2812,44 @@ def _record_delivery_commit(output_path, temp_dir):
     刻意**不改成片 mtime**：`os.replace` 保留源文件 mtime，那正是"字节何时写出"的独立证据，
     抹平它就等于放弃"陈旧产物被改名冒充"这条腿。登记两个时刻（写盘 mtime 与落槽动作），
     把三件事拆开各自裁定，判据归 generate_completion_report。
+
+    `stage` 区分两件不同的事实（2026-12-07 A1 整改）：`candidate`＝本轮媒体已合格封存但
+    **尚未进交付目录**，`slot`＝已正式发布。三腿判据量的是"字节何时写出、封存动作落在哪一
+    轮"，两者都成立；发布时刻另由 `pipeline_runner._publish_delivery_candidate()` 的
+    publication 记录承载——补资料晚于媒体生成是正常恢复场景，生成时刻与发布时刻各有自己的
+    消费者，谁都不被倒填。
     """
     st = output_path.stat()
+    marker_path = Path(temp_dir) / DELIVERY_COMMIT_MARKER
+    previous = {}
+    try:
+        if marker_path.exists():
+            _prev = json.loads(marker_path.read_text(encoding="utf-8"))
+            if isinstance(_prev, dict) and _prev.get("output") == output_path.name \
+                    and _prev.get("bytes") == st.st_size:
+                previous = _prev
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        # 旧登记读不动时不猜测它属于本片：按"无历史"处理，本轮事实照常登记
+        previous = {}
     marker = {
         "output": output_path.name,
         "bytes": st.st_size,
+        "stage": stage,
         "committed_at": datetime.now().isoformat(timespec="microseconds"),
         "artifact_mtime": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="microseconds"),
     }
-    atomic_write_json(Path(temp_dir) / DELIVERY_COMMIT_MARKER, marker)
+    # 封存时刻必须活过发布：三腿判据量的是"字节何时写出、封存动作落在哪一轮"，而发布
+    # 发生在 postprocess 区间之外（完工报告阶段）。若发布时用新时刻覆盖 committed_at，
+    # in_run_window 腿必判"落槽不在本轮 postprocess 区间内"——延后发布就被判不一致。
+    if stage == "candidate":
+        marker["sealed_at"] = marker["committed_at"]
+    elif previous.get("stage") == "candidate":
+        marker["sealed_at"] = previous.get("committed_at")
+    atomic_write_json(marker_path, marker)
     return marker
 
 
-def _commit_delivery_slot(artifact_path, output_path, temp_dir):
+def _commit_delivery_slot(artifact_path, output_path, temp_dir, stage="slot"):
     """交付槽位的唯一写入点（2026-09-20 时序修复）。
 
     背景：step3（混音）与 step6（烧字幕）曾各自把产物 rename 进
@@ -2838,6 +2865,12 @@ def _commit_delivery_slot(artifact_path, output_path, temp_dir):
     语义不可靠），失败即回滚槽位并返回 False——交付目录不得出现半成品。
     被换下的旧成片进 temp 的 {stem}.prev.mp4，绝不进成果目录：历史上一个
     "*.noaudio.mp4"（实为含音频+旧字幕的成片）曾在交付目录里被误认成成品。
+
+    2026-12-07 A1 交付恢复整改：`stage="candidate"` 时本函数改写受管候选位置，动作
+    仍是同一次原子 rename——**同一函数、同一写入责任**，只是落点由调用方（pipeline
+    runner 的 postprocess 步）在"资格尚未成立"的窗口里指定。发布到交付槽位由 runner 在
+    全部必需门禁对同一候选成立后调用本函数（stage="slot"）完成，本模块不再自行决定
+    何时算"够格交付"。
     """
     artifact_path = Path(artifact_path)
     output_path = Path(output_path)
@@ -2868,11 +2901,14 @@ def _commit_delivery_slot(artifact_path, output_path, temp_dir):
         return False
 
     size_mb = output_path.stat().st_size / 1024 / 1024
-    print(f"  Delivery slot written: {output_path} ({size_mb:.1f} MB)")
+    if stage == "candidate":
+        print(f"  Candidate sealed (受管候选位，未进成果目录): {output_path} ({size_mb:.1f} MB)")
+    else:
+        print(f"  Delivery slot written: {output_path} ({size_mb:.1f} MB)")
     if backup is not None:
         print(f"  Previous output moved to temp: {backup}")
     try:
-        _record_delivery_commit(output_path, temp_dir)
+        _record_delivery_commit(output_path, temp_dir, stage)
     except OSError as e:
         # 交付已完成，登记失败不得反把成功链判死；但报告侧会因此退回旧基准，须可见。
         print(f"  WARNING: 落槽登记写入失败（完工报告将退回 postprocess 完成时刻为基准）: {e}")
@@ -4338,6 +4374,10 @@ async def main():
                              "(saves ~5min render time; TTS step still runs — cache hits are "
                              "instant, stale text regenerates). The delivery slot is written "
                              "only after every downstream gate has passed.")
+    parser.add_argument("--stage-candidate", action="store_true",
+                        help="本模块全部门禁通过后只封存到受管候选位置（temp/_delivery_candidate/"
+                             "{video_name}），不写交付槽位——发布由 pipeline_runner 在终检/交付说明/"
+                             "报告审计对同一候选成立后完成（2026-12-07 A1 交付恢复整改）。")
     args = parser.parse_args()
 
     config_cfg = None
@@ -4436,7 +4476,19 @@ async def main():
         print("Fix the issues and re-run with --quick-fix (no need to re-render video)")
         sys.exit(1)
 
-    if not _commit_delivery_slot(working_artifact, output_file, temp_dir):
+    # 2026-12-07 A1 交付恢复整改：runner 带 --stage-candidate 时，本模块只把合格媒体
+    # 封存到受管候选位置，不写交付槽位。写入责任仍是同一个 _commit_delivery_slot()
+    # （唯一槽位写入者），只是发布时机由 runner 在"必需终检 + 交付说明检查 + 报告审计
+    # 全部对同一候选成立"之后决定——缺交付资料不再需要人工把合格片搬回成果目录。
+    if args.stage_candidate:
+        _commit_target = delivery_candidate_path(temp_dir, output_file.name)
+        _commit_target.parent.mkdir(parents=True, exist_ok=True)
+        _commit_stage = "candidate"
+    else:
+        _commit_target = output_file
+        _commit_stage = "slot"
+    if not _commit_delivery_slot(working_artifact, _commit_target, temp_dir,
+                                 stage=_commit_stage):
         sys.exit(1)
 
     print("\n✓ All checks passed. Done!")

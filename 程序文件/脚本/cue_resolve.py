@@ -36,7 +36,9 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 
 try:
@@ -49,6 +51,8 @@ import _forced_align as _fa  # 只用它的归一化：cue 词必须与对齐基
 
 ANCHOR_CHAR = "char"          # 实测字符起口
 ANCHOR_SENTENCE = "sentence"   # 句级起口（插值降级或旧记录）
+CUE_ACTIONS = ("present", "reveal", "emphasis")   # F4：在场／首次揭示（默认）／焦点强调
+DEFAULT_CUE_ACTION = "reveal"
 
 
 def normalize(text: str) -> str:
@@ -82,7 +86,8 @@ def resolve_cue(phrase, *, norm=None, chars=None, sentences=None):
     """
     out = {"cue": phrase, "status": PASS, "anchor": None, "t": None,
            "warnings": [], "occurrences": 0, "span": None,
-           "matched_ratio": None, "sentence_index": None, "reason": ""}
+           "matched_ratio": None, "sentence_index": None, "reason": "",
+           "evidence": "none"}
 
     needle = normalize(phrase)
     if not needle:
@@ -111,6 +116,7 @@ def resolve_cue(phrase, *, norm=None, chars=None, sentences=None):
         out.update(status=NOT_APPLICABLE, sentence_index=si, occurrences=len(hits),
                    anchor=ANCHOR_SENTENCE,
                    t=round(float(sentences[si].get("rel_start", 0.0)), 3),
+                   evidence="sentence_legacy",
                    reason="本场记录无字符级时间流（旧对齐记录），已降级为句级锚点")
         return out
 
@@ -155,6 +161,7 @@ def resolve_cue(phrase, *, norm=None, chars=None, sentences=None):
     if ratio != 1.0:
         un = [i + k for k, f in enumerate(flags) if f == 0]
         out.update(anchor=ANCHOR_SENTENCE, t=_sentence_time(),
+                   evidence="sentence_downgraded",
                    reason=f"覆盖字符含 {len(un)} 枚插值时刻（索引 {un[:6]}），"
                           "不得用虚构时间驱动画面，已降级句级锚点")
         out["warnings"].append("插值字符降级")
@@ -169,7 +176,8 @@ def resolve_cue(phrase, *, norm=None, chars=None, sentences=None):
             out.update(status=UNTESTED,
                        reason=f"句首字符时刻 {t} 与句级 {sent_t} 不同源，记录疑被混写")
             return out
-    out.update(anchor=ANCHOR_CHAR, t=t)
+    out.update(anchor=ANCHOR_CHAR, t=t,
+               evidence="word_char_ambiguous" if len(idxs) > 1 else "word_char")
     return out
 
 
@@ -197,6 +205,8 @@ def format_cue_line(r):
     bits.append(f"t={r['t'] if r['t'] is not None else '—'}")
     if r.get("matched_ratio") is not None:
         bits.append(f"实测字符占比={r['matched_ratio']}")
+    if r.get("evidence"):
+        bits.append(f"证据等级={r['evidence']}")
     if r.get("warnings"):
         bits.append("警告: " + "；".join(r["warnings"]))
     if r.get("reason"):
@@ -204,18 +214,189 @@ def format_cue_line(r):
     return "  [ " + " | ".join(bits) + " ]"
 
 
-def format_cue_map(entries):
-    """HTML 侧定界块内容——唯一生成点：key → 场内相对秒。
+def _comment_safe(value):
+    r"""把注里的 ASCII 引号与冒号换成全角——**块内注释永不得出现 `"…" :` 形**。
 
-    `entries` 是 [(key, t_rel), ...]；只接受已解析成功（t 非 None）的对象，
-    调用方负责把 FAIL/UNTESTED 的声明在写入前拦下（preflight 侧），此处不静默丢。
+    不是排版洁癖：`preflight_check._cue_unconsumed_keys` 用 `"([^"]+)"\s*:` 从整块里抽键，
+    注释里一旦出现引号紧跟冒号，就会造出一枚并不存在的 CUE 键，消费面 WARN 随即指错对象
+    （2026-12-04 P1 物化档位前先核的三条约束之一，另两条＝值须是 JS number、
+    `var C = {` 须仍是块内首个 `{` 赋值）。
+    """
+    return str(value).replace('"', '”').replace(':', '：')
+
+
+def format_cue_map(entries):
+    """HTML 侧定界块内容——唯一生成点：key → 场内相对秒（可选遗留档位注记）。
+
+    `entries` 是 `[(key, t_rel), ...]` 或 `[(key, t_rel, meta), ...]`；`meta` 取
+    `resolve_cue` 的 `anchor` / `matched_ratio`，物化为行尾注释 `// 锚点=… 占比=…`。
+    **生产写盘路径 `apply_cue_block` 不再传 `meta`**（2026-12-18 R4）：档位等非执行
+    诊断注记不写回渲染 HTML，避免纯注记变化改变脚本体、触发无视觉变化的整片重渲；
+    档位读数改由同源重放与验证记录承载。`meta` 形态保留仅为兼容读取旧块与夹具构造。
+
+    只接受已解析成功（t 非 None）的对象，调用方负责把 FAIL/UNTESTED 的声明在写入前拦下
+    （preflight 侧），此处不静默丢。
     """
     lines = ["/* CUE-MAP-START — 由 timeline 步按音频实测再生成，勿手改 */", "var C = {"]
-    for key, t in entries:
-        lines.append(f"  {json.dumps(str(key), ensure_ascii=False)}: {round(float(t), 3)},")
+    for entry in entries:
+        key, t = entry[0], entry[1]
+        meta = entry[2] if len(entry) > 2 else None
+        line = f"  {json.dumps(str(key), ensure_ascii=False)}: {round(float(t), 3)},"
+        if meta:
+            bits = []
+            if meta.get("anchor"):
+                bits.append(f"锚点={_comment_safe(meta['anchor'])}")
+            if meta.get("matched_ratio") is not None:
+                bits.append(f"占比={_comment_safe(meta['matched_ratio'])}")
+            if bits:
+                line += "  // " + " ".join(bits)
+        lines.append(line)
     lines.append("};")
+    lines.append("if (typeof window !== 'undefined') window.__cueRevealMap = C;")
     lines.append("/* CUE-MAP-END */")
     return "\n".join(lines)
+
+
+_CUE_MAP_LINE = re.compile(
+    r'^\s*"(?P<key>[^"]+)"\s*:\s*(?P<t>-?\d+(?:\.\d+)?)\s*,?\s*(?://\s*(?P<note>.*?))?\s*$')
+_CUE_NOTE_FIELD = re.compile(r'(锚点|占比)=(\S+)')
+_CUE_MAP_DECL_LINE = re.compile(r'^\s*(?:var|let|const)\s+[A-Za-z_$][\w$]*\s*=\s*\{\s*$')
+_CUE_MAP_CLOSE_LINE = re.compile(r'^\s*\}\s*;?\s*$')
+_CUE_MAP_ALIAS_LINE = re.compile(
+    r'^\s*if\s*\(\s*typeof\s+window\s*!==\s*[\'"]undefined[\'"]\s*\)\s*'
+    r'window\.__cueRevealMap\s*=\s*[A-Za-z_$][\w$]*\s*;?\s*$')
+
+
+def parse_cue_map(html_text):
+    """读回已写盘的 CUE-MAP 块——**唯一读取器**（门禁与用例都走这里，不各拼一份正则）。
+
+    返回 {"has_block": bool, "entries": {key: {scene, cue, t, anchor, matched_ratio}},
+          "problems": [...]}。
+
+    与写入侧的分工：`apply_cue_block` 是整块替换，本函数只读不写。2026-12-18 R3：
+    **只支持写盘器生成的形制**（双引号键 + 数值 + 固定结构行）；任何其他非空行——
+    包括单引号 JS 键、无冒号脏行、非法键——一律进 `problems`，不再静默跳过（此前
+    单引号块返回「有块、0 条、0 问题」，会让声明集合/写盘集合未闭合对账读成闭环）。
+    键按**首个** ASCII 冒号切 scene/cue，形制与 `preview_capture.js` 的
+    `node.key === scene + ':' + cue` 一致；切不到即记 problem。
+    """
+    m = re.search(re.escape(_BLOCK_START) + r'([\s\S]*?)' + re.escape(_BLOCK_END), html_text)
+    if not m:
+        return {"has_block": False, "entries": {}, "problems": []}
+    lines = m.group(1).splitlines()
+    if lines and "*/" in lines[0]:
+        lines[0] = lines[0].split("*/", 1)[1]
+    entries, problems = {}, []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        if _CUE_MAP_DECL_LINE.match(raw) or _CUE_MAP_CLOSE_LINE.match(raw) \
+                or _CUE_MAP_ALIAS_LINE.match(raw):
+            continue
+        lm = _CUE_MAP_LINE.match(raw)
+        if not lm:
+            problems.append(
+                f"CUE-MAP 行无法解析（仅支持写盘器生成的双引号键）：{stripped[:60]}")
+            continue
+        key = lm.group("key")
+        scene, sep, cue = key.partition(":")
+        if not sep or not scene or not cue:
+            problems.append(f"CUE-MAP 键「{key}」不是 `场景:词` 形制，与运行期取数不同源")
+            continue
+        if key in entries:
+            problems.append(f"CUE-MAP 键「{key}」重复出现（生成器每键只写一条）")
+            continue
+        note = {}
+        for name, value in _CUE_NOTE_FIELD.findall(lm.group("note") or ""):
+            note[name] = value
+        entries[key] = {
+            "scene": scene, "cue": cue, "t": round(float(lm.group("t")), 3),
+            "anchor": note.get("锚点"),
+            "matched_ratio": float(note["占比"]) if note.get("占比") else None,
+            "evidence": None,
+        }
+    return {"has_block": True, "entries": entries, "problems": problems}
+
+
+def _tier_of(entry):
+    return entry.get("anchor") or "未物化"
+
+
+def _format_census_lines(entries, problems):
+    counts, downgraded = {}, []
+    for entry in entries:
+        tier = _tier_of(entry)
+        counts[tier] = counts.get(tier, 0) + 1
+        if tier != ANCHOR_CHAR:
+            downgraded.append(entry)
+    total = sum(counts.values())
+    if not total:
+        return []
+    order = [ANCHOR_CHAR, ANCHOR_SENTENCE]
+    bits = [f"{tier} {counts[tier]}"
+            for tier in order + sorted(set(counts) - set(order)) if tier in counts]
+    lines = [f"  [CUE] 档位普查 {total} 条：" + " / ".join(bits)]
+    if problems:
+        lines.append("  [CUE] 块解析异常 " + str(len(problems)) + " 行："
+                     + "；".join(problems[:3]))
+    for e in downgraded[:20]:
+        line = (f"  [CUE] 降档 s{e['scene'].lstrip('sS')}「{e['cue']}」"
+                f"锚点={e.get('anchor') or '未物化'} "
+                f"占比={e['matched_ratio'] if e.get('matched_ratio') is not None else '—'} "
+                f"t={e['t']}")
+        if e.get("evidence"):
+            line += f" 证据等级={e['evidence']}"
+        lines.append(line)
+    if len(downgraded) > 20:
+        lines.append(f"  [CUE] 另有 {len(downgraded) - 20} 条降档未逐条打印"
+                     "（逐条归因走 `cue_resolve.py --manifest … --scene … --cue …`）")
+    return lines
+
+
+def anchor_census(html_text):
+    """已写盘块的档位普查 → (counts, downgraded, problems)；唯一读取入口。
+
+    `counts` 按锚点档位计数，未物化档位的块记为 `未物化`（不是 char——把旧块读成
+    "已确认全实测"正是本批要堵的那类洗白）。`downgraded` = 非 char 档的条目列表。
+    """
+    parsed = parse_cue_map(html_text)
+    counts, downgraded = {}, []
+    for entry in parsed["entries"].values():
+        tier = _tier_of(entry)
+        counts[tier] = counts.get(tier, 0) + 1
+        if tier != ANCHOR_CHAR:
+            downgraded.append(entry)
+    return counts, downgraded, parsed["problems"]
+
+
+def format_anchor_census_lines(html_text):
+    """旧写盘块（带遗留档位注记）的普查报告行——唯一生成点。
+
+    2026-12-18 R4 起生产写盘不再把档位注记写进 HTML，生产留痕改由
+    `format_resolved_census_lines(resolved)` 从同源解析结果生成；本函数保留用于
+    读取旧块/测试夹具，两者共用 `_format_census_lines` 避免两套文案。
+    """
+    parsed = parse_cue_map(html_text)
+    return _format_census_lines(list(parsed["entries"].values()), parsed["problems"])
+
+
+def format_resolved_census_lines(resolved):
+    """从本轮解析结果直接生成档位普查行（R4：档位不再写回渲染 HTML 的唯一载体）。"""
+    entries, seen = [], set()
+    for sid, cue, r in resolved:
+        if r.get("status") not in (PASS, NOT_APPLICABLE) or r.get("t") is None:
+            continue
+        key = f"{sid}:{cue}"
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append({
+            "scene": str(sid), "cue": cue, "key": key, "t": r.get("t"),
+            "anchor": r.get("anchor"), "matched_ratio": r.get("matched_ratio"),
+            "evidence": r.get("evidence"),
+        })
+    return _format_census_lines(entries, [])
 
 
 def load_manifest(path):
@@ -229,29 +410,82 @@ def load_manifest(path):
 # 词级 cue 声明只有一种写法：场景 div 内的元素属性 `data-cue-at="旁白里的词"`。
 # 解析也只有一个函数——preflight 的契约校验与 timeline 的写入侧共用它，
 # 两处各写一份正则即两套语法（A06 同族：改了一处，另一处照常"读不到"而不报错）。
-_CUE_ATTR_RE = re.compile(r'data-cue-at\s*=\s*"([^"]*)"')
-_SCENE_DIV_RE = re.compile(r'data-scene-id\s*=\s*"(s?\d+)"')
+_VOID_HTML_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+    "meta", "param", "source", "track", "wbr",
+}
+_RAW_TEXT_ELEMENTS = (
+    "script", "style", "noscript", "textarea", "title", "xmp", "iframe",
+    "noembed", "noframes",
+)
+
+
+class _CueDeclarationParser(HTMLParser):
+    CDATA_CONTENT_ELEMENTS = _RAW_TEXT_ELEMENTS
+
+    def __init__(self, text):
+        super().__init__(convert_charrefs=True)
+        self.text = text
+        self.line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
+        self.stack = []
+        self.inert_depth = 0
+        self.out = []
+
+    def _record(self, tag, attrs):
+        values = dict(attrs)
+        if "data-cue-at" not in values:
+            return
+        own_scene = values.get("data-scene-id")
+        owner = own_scene if own_scene is not None else next(
+            (sid for _, sid in reversed(self.stack) if sid is not None), None)
+        line, column = self.getpos()
+        raw_match = values.get("data-cue-match")
+        raw_action = values.get("data-cue-action")
+        self.out.append({
+            "scene_id": owner,
+            "cue": (values.get("data-cue-at") or "").strip(),
+            "match": raw_match.strip() if raw_match is not None else None,
+            "action": raw_action.strip() if raw_action is not None else None,
+            "at": self.line_starts[line - 1] + column,
+        })
+
+    def handle_starttag(self, tag, attrs):
+        if self.inert_depth:
+            if tag in {"template", "noscript"}:
+                self.inert_depth += 1
+            return
+        self._record(tag, attrs)
+        if tag in {"template", "noscript"}:
+            self.inert_depth = 1
+            return
+        if tag not in _VOID_HTML_TAGS:
+            self.stack.append((tag, dict(attrs).get("data-scene-id")))
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if tag in {"template", "noscript"} and self.inert_depth:
+            self.inert_depth -= 1
+            return
+        if self.inert_depth:
+            return
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
 
 
 def scan_cue_declarations(html_text):
     """返回 [{"scene_id": "s3", "cue": "耐火极限", "at": 偏移}]，按文档顺序。
 
-    场景归属＝该属性之前**最近**的一个 `data-scene-id`（模板里场景 div 平铺，
-    元素嵌在其内）。找不到归属即返回 scene_id=None，由调用方按"声明写了但不知属于哪场"
-    判 FAIL——不得静默丢。
+    场景归属取最近的活动场景祖先；注释、脚本字符串与单引号属性按 HTML 语法处理，
+    与浏览器 `querySelectorAll('[data-cue-at]')` 的声明集合保持一致。
     """
-    out = []
-    scene_marks = [(m.start(), m.group(1)) for m in _SCENE_DIV_RE.finditer(html_text)]
-    for m in _CUE_ATTR_RE.finditer(html_text):
-        owner = None
-        for pos, sid in scene_marks:
-            if pos < m.start():
-                owner = sid
-            else:
-                break
-        cue = m.group(1).strip()
-        out.append({"scene_id": owner, "cue": cue, "at": m.start()})
-    return out
+    parser = _CueDeclarationParser(html_text)
+    parser.feed(html_text)
+    parser.close()
+    return parser.out
 
 
 def format_declaration_error(d):
@@ -269,6 +503,26 @@ def normalize_scene_id(sid) -> str:
     "该场没有 cue"而不是"没查到"（A06 同族）。
     """
     return "" if sid is None else str(sid).strip().lstrip("sS")
+
+
+def lookup_scene(scenes_by_id, sid):
+    """按场景编号查记录节——**三形归一查表**的唯一持有者。
+
+    存在理由：命名两侧本就不同形（HTML 写 `s12`；manifest 实测本仓 62 份用纯数字
+    `12`、13 份用 `s12`）。单取任一形都会在另一半项目上落空，而"落空"在 cue 链上的
+    表现是"该场没有记录"而非"没查到"（2026-12-04 复盘 P1 补节：归因面 CLI 曾是裸
+    `rec.get(str(a.scene))`，`--scene 12` 撞上 rc=2，而 `--help` 教的正是这一形）。
+    取数顺序＝**旧行为优先**：先纯数字（原 `normalize_scene_id` 那一站）、再原值，
+    最后才补 `s` 前缀形，避免同表并存 `12`/`s12` 时改判指向。调用方拿到 None 必须自行
+    点名，不得当"没有 cue"。
+    """
+    if not isinstance(scenes_by_id, dict):
+        return None
+    bare = normalize_scene_id(sid)
+    for cand in (bare, "" if sid is None else str(sid), ("s" + bare) if bare else ""):
+        if cand and cand in scenes_by_id:
+            return scenes_by_id[cand]
+    return None
 
 
 # ── 写入面（HTML 定界块的唯一改写者）──────────────────────────────────────
@@ -289,16 +543,241 @@ def _find_script_insert_pos(html_text):
       首跑：dump-dom 里 `window.C` 读不到、块出现在 `</div>` 与 `<script>` 之间），
       夹具面（B8 只验"有没有 script 可放"）看不见它——所以两处都补了断言。
 
-    宁可判未测也不猜一个位置：找不到含 `timeline(` 的 script 即返回 None。
+    宁可判未测也不猜一个位置：找不到含 `timeline(` 的活动 script 即返回 None。
     """
-    for m in re.finditer(r'<script\b[^>]*>', html_text):
-        tail = html_text[m.end():m.end() + 200000]
-        close = tail.find('</script>')
-        if close == -1:
-            continue
-        if 'timeline(' in tail[:close]:
-            return m.end()
+    for body_start, _body_end, body, _script_type in _active_script_bodies(html_text):
+        if "timeline(" in body:
+            return body_start
     return None
+
+
+_EXECUTABLE_SCRIPT_TYPES = {
+    "", "module", "text/javascript", "application/javascript", "text/ecmascript",
+    "application/ecmascript", "text/jscript", "text/livescript",
+    "application/x-javascript", "application/x-ecmascript", "text/x-javascript",
+    "text/x-ecmascript",
+}
+
+
+def _script_type_essence(value):
+    return (value or "").split(";", 1)[0].strip().lower()
+
+
+def _script_type_is_executable(value):
+    return _script_type_essence(value) in _EXECUTABLE_SCRIPT_TYPES
+
+
+class _ActiveScriptParser(HTMLParser):
+    CDATA_CONTENT_ELEMENTS = _RAW_TEXT_ELEMENTS
+
+    def __init__(self, text):
+        super().__init__(convert_charrefs=True)
+        self.text = text
+        self.line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
+        self.inert_depth = 0
+        self.in_script = False
+        self.script_start = None
+        self.script_end = None
+        self.script_type = ""
+        self.scripts = []
+        self.external_scripts = []
+
+    def _offset(self):
+        line, column = self.getpos()
+        return self.line_starts[line - 1] + column
+
+    def handle_starttag(self, tag, attrs):
+        if self.inert_depth:
+            if tag in {"template", "noscript"}:
+                self.inert_depth += 1
+            return
+        if tag in {"template", "noscript"}:
+            self.inert_depth = 1
+            return
+        if tag == "script":
+            attrs_by_name = dict(attrs)
+            if "src" in attrs_by_name or not _script_type_is_executable(attrs_by_name.get("type")):
+                if "src" in attrs_by_name and _script_type_is_executable(attrs_by_name.get("type")):
+                    self.external_scripts.append({
+                        "offset": self._offset(),
+                        "src": attrs_by_name.get("src") or "",
+                        "type": attrs_by_name.get("type") or "",
+                        "async": "async" in attrs_by_name,
+                        "defer": "defer" in attrs_by_name,
+                    })
+                return
+            self.in_script = True
+            self.script_start = None
+            self.script_end = None
+            self.script_type = attrs_by_name.get("type") or ""
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+    def handle_data(self, data):
+        if not self.in_script:
+            return
+        start = self._offset()
+        if self.script_start is None:
+            self.script_start = start
+        self.script_end = start + len(data)
+
+    def handle_endtag(self, tag):
+        if tag in {"template", "noscript"} and self.inert_depth:
+            self.inert_depth -= 1
+            return
+        if self.inert_depth:
+            return
+        if tag == "script" and self.in_script:
+            self._finish_script()
+            self.in_script = False
+
+    def _finish_script(self):
+        if self.script_start is not None and self.script_end is not None:
+            self.scripts.append((self.script_start, self.script_end,
+                                 self.text[self.script_start:self.script_end],
+                                 self.script_type))
+        self.script_start = None
+        self.script_end = None
+        self.script_type = ""
+
+    def close(self):
+        super().close()
+        if self.in_script:
+            self._finish_script()
+
+
+def _active_script_bodies(html_text):
+    parser = _ActiveScriptParser(html_text)
+    parser.feed(html_text)
+    parser.close()
+    return parser.scripts
+
+
+def _active_external_scripts(html_text):
+    parser = _ActiveScriptParser(html_text)
+    parser.feed(html_text)
+    parser.close()
+    return parser.external_scripts
+
+
+def find_cue_map_overwrites(html_text):
+    """CUE-MAP 定界块之后，同脚本或后续 script 里会清空 map 变量的绑定/赋值。"""
+    start = html_text.find(_BLOCK_START)
+    if start < 0:
+        return []
+    end = html_text.find(_BLOCK_END, start)
+    if end < 0:
+        return ["CUE-MAP 起始定界在位而尾定界缺失；覆盖扫描无法安全定界，不得假定后续脚本安全"]
+    end += len(_BLOCK_END)
+    block = html_text[start:end]
+    vm = re.search(r'(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*\{', block)
+    if not vm:
+        return ["CUE-MAP 变量声明无法解析为对象字面量；覆盖扫描无法确认绑定，不得假定后续脚本安全"]
+    scripts = []
+    contains_active_map = False
+    for body_start, body_end, body, script_type in _active_script_bodies(html_text):
+        source_type = "module" if _script_type_essence(script_type) == "module" else "script"
+        contains_cue_map = body_start <= start and end <= body_end
+        contains_active_map = contains_active_map or contains_cue_map
+        scan_from = len(body) if body_end <= end else max(body_start, end) - body_start
+        scripts.append({
+            "index": len(scripts),
+            "body": body,
+            "scan_from": scan_from,
+            "base_line": html_text.count("\n", 0, body_start) + 1,
+            "source_type": source_type,
+            "contains_cue_map": contains_cue_map,
+        })
+    if not contains_active_map:
+        return ["CUE-MAP 定界块不在任何活动 script 内；覆盖扫描无法确认绑定域，不得假定后续脚本安全"]
+    cue_map_global = next(script["source_type"] == "script" for script in scripts
+                          if script["contains_cue_map"])
+    if cue_map_global:
+        for script in scripts:
+            if script["source_type"] == "module":
+                script["scan_from"] = 0
+    external_problems = []
+    for script in _active_external_scripts(html_text):
+        deferred = (script["async"] or script["defer"]
+                    or _script_type_essence(script["type"]) == "module")
+        if script["offset"] < end and not deferred:
+            continue
+        line = html_text.count("\n", 0, script["offset"]) + 1
+        src = script["src"] or "<空 src>"
+        external_problems.append(
+            f"CUE-MAP 后第 {line} 行存在外部脚本 `{src}`，其内容未纳入静态覆盖扫描；不得假定安全")
+    if external_problems:
+        return external_problems
+    if not scripts:
+        return []
+    helper = Path(__file__).with_name("cue_overwrite_scan.js")
+    try:
+        proc = subprocess.run(
+            ["node", str(helper)],
+            input=json.dumps({"var": vm.group(1), "scripts": scripts,
+                              "cue_map_global": cue_map_global}, ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [f"CUE-MAP 覆盖扫描器不可用（{type(exc).__name__}: {exc}）；不得假定后续脚本安全"]
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "无输出").strip().splitlines()
+        return [f"CUE-MAP 覆盖扫描器失败（exit={proc.returncode}）：{detail[-1] if detail else '无归因'}"]
+    try:
+        result = json.loads(proc.stdout)
+    except ValueError as exc:
+        return [f"CUE-MAP 覆盖扫描器输出不可解析（{type(exc).__name__}: {exc}）；不得假定后续脚本安全"]
+    if not isinstance(result, dict):
+        return ["CUE-MAP 覆盖扫描器输出不是对象；不得假定后续脚本安全"]
+    if result.get("error"):
+        return [f"CUE-MAP 覆盖扫描失败：{result['error']}"]
+    raw_hits = result.get("hits")
+    if not isinstance(raw_hits, list):
+        return ["CUE-MAP 覆盖扫描器输出缺少 hits 列表；不得假定后续脚本安全"]
+    raw_external = result.get("external", [])
+    if not isinstance(raw_external, list):
+        return ["CUE-MAP 覆盖扫描器输出 external 不是列表；不得假定后续脚本安全"]
+    external_problems = []
+    for item in raw_external:
+        if not isinstance(item, dict):
+            return ["CUE-MAP 覆盖扫描器输出含非对象外部依赖；不得假定后续脚本安全"]
+        try:
+            script_index = int(item.get("script") or 0)
+            line_in_script = int(item.get("line") or 0)
+        except (TypeError, ValueError):
+            return ["CUE-MAP 覆盖扫描器输出含不可读外部依赖坐标；不得假定后续脚本安全"]
+        if script_index < 0 or script_index >= len(scripts) or line_in_script <= 0:
+            return ["CUE-MAP 覆盖扫描器输出外部依赖坐标越界；不得假定后续脚本安全"]
+        line = line_in_script + int(scripts[script_index]["base_line"]) - 1
+        kind = str(item.get("kind") or "import")
+        stmt = str(item.get("stmt") or kind)
+        external_problems.append(
+            f"CUE-MAP 所在或后续 module 第 {line} 行包含 `{stmt}`，"
+            f"外部 {kind} 内容未纳入静态覆盖扫描；不得假定安全")
+    if external_problems:
+        return external_problems
+    hits, seen = [], set()
+    for hit in raw_hits:
+        if not isinstance(hit, dict):
+            return ["CUE-MAP 覆盖扫描器输出含非对象命中；不得假定后续脚本安全"]
+        try:
+            script_index = int(hit.get("script") or 0)
+            line_in_script = int(hit.get("line") or 0)
+        except (TypeError, ValueError):
+            return ["CUE-MAP 覆盖扫描器输出含不可读坐标；不得假定后续脚本安全"]
+        if script_index < 0 or script_index >= len(scripts) or line_in_script <= 0:
+            return ["CUE-MAP 覆盖扫描器输出坐标越界；不得假定后续脚本安全"]
+        line = line_in_script + int(scripts[script_index]["base_line"]) - 1
+        stmt = str(hit.get("stmt") or "C")
+        if line not in seen:
+            seen.add(line)
+            hits.append((line, stmt))
+    return [
+        f"CUE-MAP 后第 {line} 行再次初始化 `{stmt}`，会在运行期清空或覆盖实测词级时刻；"
+        "请删除重复赋值，或把 CUE-MAP 移到最终初始化之后"
+        for line, stmt in hits
+    ]
 
 
 def apply_cue_block(html_text, resolved):
@@ -306,13 +785,16 @@ def apply_cue_block(html_text, resolved):
 
     `resolved` = [(scene_id, cue, resolution_dict), ...]（调用方负责逐条解析，本函数不重新解析）。
 
-    三条规则：
+    四条规则：
       1. **无声明即零动作**：changed=False 且原文逐字节返回——这是"存量项目零字节变化"那条
          硬前置的实现形态；写成"总是输出一个空块"会让每个存量项目的 index.html 变字节，
          进而 render 步判 inputs-changed＝一次全量渲染。
       2. **整块再生成**：已存在的块按定界符整段替换，值直接来自本次解析，不做算术叠加。
       3. 只写解析成功的条目；任何 FAIL/UNTESTED 都由 problems 带回，调用方必须在**写盘之前**
          拦下（写一半＝交付一份 cue 永不亮的成片）。
+      4. 写出的 CUE-MAP 之后不得再有同脚本或后续 script 中的全局初始化/赋值，否则运行期会清空
+         或覆盖实测时刻；命中即拒绝写出并点名。前置 inline module、动态 import/re-export 与函数体内
+         潜在延迟写入也必须扫描，不能仅按 HTML 出现位置认定其在 map 前已同步完成。
     """
     problems = []
     entries = []
@@ -333,6 +815,8 @@ def apply_cue_block(html_text, resolved):
                                     f"（{seen[key]} / {t}）——记录不同源，无从取舍")
                 continue
             seen[key] = t
+            # 生产写盘不再把档位/占比等非执行诊断注记写进渲染 HTML（R4）：
+            # 档位读数由同源解析结果的报告行与预览期验证记录承载。
             entries.append((key, t))
         else:
             # FAIL 与 UNTESTED 同权带回（2026-10-12 写入面探针实测：旧实现写作
@@ -352,48 +836,63 @@ def apply_cue_block(html_text, resolved):
         if j == -1:
             return html_text, False, ["CUE-MAP 起始定界在位而尾定界缺失——半截块无从整块替换"]
         j += len(_BLOCK_END)
-        return html_text[:i] + block + html_text[j:], True, []
-    pos = _find_script_insert_pos(html_text)
-    if pos is None:
-        return html_text, False, ["HTML 里找不到构造 GSAP timeline 的 script，cue 块无处安放"
-                                  "（放在其后会让 C 在被求值时是 undefined）"]
-    return html_text[:pos] + block + "\n" + html_text[pos:], True, []
+        candidate = html_text[:i] + block + html_text[j:]
+    else:
+        pos = _find_script_insert_pos(html_text)
+        if pos is None:
+            return html_text, False, ["HTML 里找不到构造 GSAP timeline 的 script，cue 块无处安放"
+                                      "（放在其后会让 C 在被求值时是 undefined）"]
+        candidate = html_text[:pos] + block + "\n" + html_text[pos:]
+    overwrite_problems = find_cue_map_overwrites(candidate)
+    if overwrite_problems:
+        return html_text, False, overwrite_problems
+    return candidate, True, []
+
+
+def resolve_declarations(html_text, scenes_by_id):
+    """声明 → 解析（唯一入口的内部步骤）：返回 (resolved, problems)。
+
+    `resolved` 元素为 `(scene_id, cue_concept, resolution)`；键身份与 JS 引用都用
+    `data-cue-at`（业务概念），ASR 匹配片段用可选 `data-cue-match`（缺省回退概念词，
+    旧写法语义不变）。单引号/其他 HTML 属性语法由 `_CueDeclarationParser` 统一处理。
+    """
+    decls = scan_cue_declarations(html_text)
+    resolved = []
+    problems = []
+    for d in decls:
+        entry = lookup_scene(scenes_by_id, d['scene_id'])
+        if entry is None:
+            # 声明在位但该场没有时间记录：无从裁定，不得静默当"没有 cue"
+            problems.append(f"场景 {d['scene_id']} 声明了 cue「{d['cue']}」"
+                            "但该场在时间记录里没有条目，解析侧无从取数")
+            continue
+        phrase = d['match'] if d.get('match') is not None else d['cue']
+        r = resolve_cue(phrase, norm=entry.get('norm'), chars=entry.get('chars'),
+                        sentences=entry.get('sentences'))
+        resolved.append((d['scene_id'], d['cue'], r))
+    return resolved, problems
+
+
+def resolve_and_apply_with_report(html_text, scenes_by_id):
+    """同 `resolve_and_apply`，额外返回同源解析的档位普查报告行（R4 留痕载体）。"""
+    resolved, problems = resolve_declarations(html_text, scenes_by_id)
+    if problems:
+        return html_text, False, problems, []
+    new_html, changed, apply_problems = apply_cue_block(html_text, resolved)
+    lines = format_resolved_census_lines(resolved) if changed else []
+    return new_html, changed, apply_problems, lines
 
 
 def resolve_and_apply(html_text, scenes_by_id):
     """声明 → 解析 → 写入的一体化入口（timeline 步与 preflight 共用同一链）。
 
     `scenes_by_id`：{scene_id → manifest 的 scenes[] 元素}；id 允许带或不带前导 's'
-    （HTML 用 `s3`，manifest 用 `3`——两侧命名不同是历史事实，此处归一而不是要求改两侧）。
+    （HTML 用 `s3`，manifest 两种形制实测都在用，故查表走 `lookup_scene` 双取而不是要求改两侧）。
     返回 (new_html, changed, problems)。
     """
-    def _lookup(sid):
-        key = str(sid) if sid is not None else ""
-        for cand in (normalize_scene_id(sid), key):
-            if cand and cand in scenes_by_id:
-                return scenes_by_id[cand]
-        return None
-
-    decls = scan_cue_declarations(html_text)
-    resolved = []
-    problems = []
-    for d in decls:
-        entry = _lookup(d['scene_id'])
-        if entry is None:
-            # 声明在位但该场没有时间记录：无从裁定，不得静默当"没有 cue"
-            problems.append(f"场景 {d['scene_id']} 声明了 cue「{d['cue']}」"
-                            "但该场在时间记录里没有条目，解析侧无从取数")
-            continue
-        r = resolve_cue(d['cue'], norm=entry.get('norm'), chars=entry.get('chars'),
-                        sentences=entry.get('sentences'))
-        resolved.append((d['scene_id'], d['cue'], r))
-    if problems:
-        # 查表侧的问题必须在此带回，不得交给 apply_cue_block 顺手发现：那里只看得见
-        # `resolved`，而这类声明根本没进 resolved（记录缺失＝无从解析）。旧实现让这一行
-        # 缺席，实测形态是"manifest 整份缺失 → 退出码 0、HTML 不写块、全绿"
-        # （2026-10-12 写入面探针 q5），即把"没记录"读成"没有 cue"。
-        return html_text, False, problems
-    return apply_cue_block(html_text, resolved)
+    new_html, changed, problems, _lines = resolve_and_apply_with_report(
+        html_text, scenes_by_id)
+    return new_html, changed, problems
 
 
 # ── 分镜侧预检（零 ASR、零渲染、零 TTS）─────────────────────────────────────
@@ -533,7 +1032,7 @@ def main(argv=None):
         pass
     ap = argparse.ArgumentParser(description="Resolve word-level cues against the timeline manifest")
     ap.add_argument("--manifest", help="_timeline_manifest.json 路径（解析归因面）")
-    ap.add_argument("--scene", help="scene_id（如 3）")
+    ap.add_argument("--scene", help="scene_id，带不带前导 s 都可（如 3 与 s3 取同一条记录）")
     ap.add_argument("--cue", action="append", help="cue 词，可重复")
     ap.add_argument("--narration", help="narration.json 路径（落点预检面，零 ASR 零渲染）")
     ap.add_argument("--html", help="index.html 路径；预检面缺 --cue 时从这里取 data-cue-at 声明")
@@ -545,7 +1044,7 @@ def main(argv=None):
         print("[FAIL] 解析归因面需要 --manifest、--scene 与至少一枚 --cue")
         return 2
     rec = load_manifest(a.manifest)
-    entry = rec.get(str(a.scene))
+    entry = lookup_scene(rec, a.scene)
     if entry is None:
         print(f"[FAIL] manifest 里没有 scene {a.scene}（现有：{sorted(rec)}）")
         return 2

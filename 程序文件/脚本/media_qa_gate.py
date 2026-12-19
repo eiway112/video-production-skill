@@ -780,25 +780,51 @@ def delivery_notes_path(video_path) -> Path:
     return p.parents[1] / f"交付说明_{p.stem}.md"
 
 
-def find_mismatched_delivery_notes(notes: Path):
-    """推导落点不存在时，同层已有的其它 `交付说明_*.md`（命名不符候选）。
+def find_mismatched_delivery_notes(notes: Path, video_name=None, project_name=None):
+    """推导落点不存在时，**有可核关联证据**的其它 `交付说明_*.md`（命名不符候选）。
 
     存在理由：说明文件名与 config `paths.video_name` 不一致时，自动写入分支只报
     "尚未创建"、审计第 6 维据此判"缺该节"——归因把**建错了名字**说成**没建**，人据
     此会去补建甚至重跑全链，而真实修法只是改名 + 单步补写（零重渲）。
 
-    返回文件名列表（可为空＝同层确无其它说明）。目录不可读时按空处理：本函数只影响
-    **归因文案**，不影响裁定方向——审计第 6 维在两种形态下都照样判红，不会因扫不动
-    而把缺节洗白成通过。
+    收窄（2026-12-07 A1 交付恢复整改）：旧实现把同层**全部**历史说明都列成本项目错名
+    候选。`成果文件/` 是常驻多项目目录（现读上百份说明），于是一轮缺说明就在归因里
+    把无关项目点名一遍，读者反而看不出"这版究竟是建错名还是没建"。现只认两类证据：
+      ① 同修订族——去 `_修订NN` 后与推导名同基名（`_script_env.revision_base_stem`
+        单源，读写侧共用）；
+      ② 正文引用——该 md 内容出现目标片名或项目名（说明文件本应写明对应成片）。
+    两类都没有即返回空，调用方据此报"缺少准确目标文件"，不再猜业务等价文件名。
+
+    目录不可读时按空处理：本函数只影响**归因文案**，不影响裁定方向——审计第 6 维在两种
+    形态下都照样判红，不会因扫不动而把缺节洗白成通过。
     """
-    parent = Path(notes).parent
+    from _script_env import revision_base_stem
+
+    target = Path(notes)
+    parent = target.parent
     try:
         if not parent.is_dir():
             return []
-        return sorted(p.name for p in parent.glob("交付说明_*.md")
-                      if p.name != Path(notes).name and p.is_file())
+        others = sorted(p for p in parent.glob("交付说明_*.md")
+                        if p.name != target.name and p.is_file())
     except OSError:
         return []
+    base = revision_base_stem(target.stem)
+    keys = [str(k) for k in (video_name, project_name) if k]
+    linked = []
+    for p in others:
+        if revision_base_stem(p.stem) == base:
+            linked.append(p.name)
+            continue
+        if not keys:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if any(k in text for k in keys):
+            linked.append(p.name)
+    return linked
 
 
 def format_notes_name_mismatch(notes: Path, candidates) -> str:
