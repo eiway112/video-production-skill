@@ -33,6 +33,9 @@
      **键缺时回退作者写的固定秒**并单独计入 `tweens_cue_fallback`——回退值是撰写侧估算，
      不是实测时刻，故它算"解析成功"但可能在音频上偏移；CUE-MAP 整块缺席时一律按
      `unparsed` 处理（不得按 0 计，否则把"没解析"洗成"从场首开始"）。
+     骨架原语另有一种等价的具名变量写法：`var c3r1 = cueAt('s3','做法 A', T.s3+…)`
+     再以 `c3r1`／`c3r1+0.15` 传给 `tl.*`（2026-12-20 版式 01 骨架）；该声明按同一
+     `CUE-MAP` 口径解析并同样分记 resolved／fallback，不识别时会被读成 cue 锚 0 条。
   ④ **节拍子面**（`cue_beats`）：同一场内相邻 cue 时刻之差的中位与最大——即"画面多久换
      一次焦点"。它答的是**换焦点的频率**，不答"两次之间画面有没有在动"（后者看
      `frame_occupancy` 的活跃度子面），两者不得互替。2026-11-08 观感批的病灶就是
@@ -55,7 +58,7 @@ CALIBER = {"default_duration": DEFAULT_DURATION,
            "loop_treatment": "repeat:-1 计入含循环覆盖，剔除出推进型覆盖",
            "instant_treatment": "tl.set／tl.call 按 GSAP 语义零时长，"
                                 "计入 tweens_instant_statements，不入任一腿",
-           "cue_treatment": "cue('sN','词',fallback) 按 CUE-MAP 解析为场内相对秒；"
+           "cue_treatment": "cue('sN','词',fallback) 与 var x=cueAt('sN','词',fallback) 均按 CUE-MAP 解析为场内相对秒；"
                             "键缺回退作者固定秒并单计，CUE-MAP 缺席一律 unparsed",
            "expr_treatment": "锚／时长写成 T.sN±具名常量 或含 sceneWindow(N) 的算式时，"
                              "按受限求值器精确解出（文法仅 + - * / 括号、数字、T.<场>、"
@@ -79,6 +82,10 @@ _ANCHOR = re.compile(r'^T\.(\w+)(?:\s*([+-])\s*([0-9.]+))?$')
 _CUE_ANCHOR = re.compile(
     r"^T\.(\w+)\s*\+\s*cue\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]*)['\"]"
     r"\s*(?:,\s*([0-9.]+)\s*)?\)\s*(?:([+-])\s*([0-9.]+))?$")
+# 辅助函数外的具名 cue 声明：`var c3r1 = cueAt('s3','做法 A', T.s3+sceneWindow(3)*0.09);`
+# 调用实参里只出现变量名（`c3r1`／`c3r1+0.15`），不认声明就只落进 variable_anchor/unparsed。
+_CUE_AT_DECL = re.compile(r'\b(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*cueAt\s*\(')
+_CUE_VAR_ANCHOR = re.compile(r'^([A-Za-z_$][\w$]*)(?:\s*([+-])\s*([0-9.]+))?$')
 # 辅助函数内的变量锚（`onAt`／`offAt - 0.45`）：同一语句按数据执行 N 次，静态面看不见其覆盖
 _VAR_ANCHOR = re.compile(r'^[A-Za-z_$][\w$]*(?:\s*[+-]\s*[0-9.]+)?$')
 # 具名数值常量：`var PLAY_HEAD = 1.2;`。骨架把"让开入场/退场"这类偏移沉成常量，
@@ -510,6 +517,45 @@ def _cue_beats(cue_map):
             "interval_max": round(float(max(iv)), 2)}
 
 
+def _collect_cue_at_vars(txt):
+    """收集 `var x = cueAt('sN','词',兜底表达式)` 声明：name -> (scene, word, fb|None)。"""
+    out = {}
+    for m in _CUE_AT_DECL.finditer(txt):
+        seg = _match_call(txt, m.end() - 1)
+        if seg is None:
+            continue
+        args = _split_args(seg[1:-1])
+        if len(args) < 2:
+            continue
+        a0, a1 = args[0].strip(), args[1].strip()
+        if (len(a0) < 2 or a0[0] not in "\"'" or a0[-1] != a0[0]
+                or len(a1) < 2 or a1[0] not in "\"'" or a1[-1] != a1[0]):
+            continue
+        fb = args[2].strip() if len(args) >= 3 and args[2].strip() else None
+        out[m.group(1)] = (a0[1:-1].strip(), a1[1:-1], fb)
+    return out
+
+
+def _resolve_cue_fallback(fb, scene, T, consts, win):
+    """把 cueAt 声明的兜底时间解成绝对秒；解不出或跨场返回 None（交调用方按 unparsed 点名）。"""
+    if fb is None:
+        return None
+    if _BARE.match(fb):
+        return float(fb)
+    if "T" not in fb:
+        return None
+    refs = set(_TREF.findall(fb))
+    if refs and refs != {scene}:
+        return None
+    try:
+        v, keys = _eval_time_expr(fb, T, consts, win)
+    except _ExprFail:
+        return None
+    if keys and keys != {scene}:
+        return None
+    return v
+
+
 def _coverage(intervals, win):
     """返回 (覆盖率, 最长无覆盖段秒数)。区间先夹到窗口内，夹空者由调用方计数不入分母。"""
     merged = _merge(intervals)
@@ -571,6 +617,7 @@ def measure(html_path):
     beats = _cue_beats(cue_map)
 
     consts = _collect_consts(txt)
+    cue_vars = _collect_cue_at_vars(txt)
     per = {k: [] for k in win}
     per_noloop = {k: [] for k in win}
     unparsed = out_of_window = default_dur = total = instant = 0
@@ -587,6 +634,7 @@ def measure(html_path):
         anchor = args[-1] if args else ''
         g, b = _ANCHOR.match(anchor), _BARE.match(anchor)
         cg = _CUE_ANCHOR.match(anchor)
+        cv = _CUE_VAR_ANCHOR.match(anchor)
         if g and g.group(1) in T:
             key, a = g.group(1), T[g.group(1)]
             if g.group(2):
@@ -606,6 +654,27 @@ def measure(html_path):
                 continue
             if cg.group(5):
                 a += float(cg.group(6)) * (1 if cg.group(5) == '+' else -1)
+        elif cv and cv.group(1) in cue_vars and cue_vars[cv.group(1)][0] in T:
+            _scene, _word, _fb = cue_vars[cv.group(1)]
+            key = _scene
+            _ck = f"{_scene}:{_word}"
+            _mapped = cue_map.get(_ck)
+            if _mapped is not None:
+                a = T[key] + _mapped
+                cue_resolved += 1
+            elif _fb is not None:
+                _fv = _resolve_cue_fallback(_fb, _scene, T, consts, win)
+                if _fv is None:
+                    unparsed += 1
+                    continue
+                a = _fv
+                cue_fallback += 1
+            else:
+                # cueAt 键缺且无兜底＝无从定位，不得按场首计
+                unparsed += 1
+                continue
+            if cv.group(2):
+                a += float(cv.group(3)) * (1 if cv.group(2) == '+' else -1)
         elif b:
             v = float(b.group(1))
             key = next((k for k, (s0, s1) in win.items() if s0 <= v < s1), None)

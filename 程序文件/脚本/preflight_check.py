@@ -106,6 +106,12 @@ RENDER_CRITICAL_CHECKS = {
     # 偏移、未关 immediateRender → t=0 即不透明盖住低层场景。预览/presence 都量不到
     # 兄弟场景遮挡，只有全量渲完才暴露（一次白渲实证）。落地当轮全仓 0 命中＝无错杀。
     "transition_occlusion",
+    # check 7k（2026-12-20 横屏修订 01 复盘）：同目标先隐藏入场（fromTo opacity<=0.05
+    # 或 growLayer），后段再写默认 immediateRender 的 fromTo 且 from opacity∈(0,1)，
+    # 构建期会把初态设成该值覆盖 opacity:0 → 说明行/卡片早于主体露出、顺序错乱。
+    # 落地当轮全仓 94 份 index.html 仅命中某已交付横屏修订项目 26 处
+    # （真实缺陷）；其余项目与骨架 0 命中。存量项目 audit 模式降 warning 不阻断。
+    "reveal_pulse",
 }
 
 
@@ -2240,6 +2246,63 @@ def check_transition_occlusion(html_path: Path, r: PreflightResult):
         r.ok(f"场景根 fromTo {n_root} 条均无 t=0 遮挡与揭示不持久形态", check_id="transition_occlusion")
 
 
+def check_reveal_pulse(html_path: Path, r: PreflightResult):
+    """CRITICAL (结构级): 入场隐藏态是否被后段默认 immediateRender 的脉冲 fromTo 覆盖。
+
+    存在理由（2026-12-20 横屏修订 01 复盘）：GSAP `fromTo` 默认 `immediateRender:true`，
+    构建期就把 from 初态写进元素。同目标先有隐藏入场（`tl.fromTo` 的 from
+    opacity<=0.05，或骨架隐藏原语 `growLayer` 的 opacity:0），后段又写默认
+    immediateRender 的脉冲 `fromTo({opacity:0.7}, …)`，构建期会把初态设成 0.7，
+    覆盖 reveal 的 opacity:0，导致说明行/卡片早于主体露出、顺序错乱。
+    预览采样只量「词/场窗对应时刻的可见性」，量不到构建期初态被后写 tween 改写；
+    只有逐帧看片才暴露，故由静态预检拦在渲染前（判据本体单源住 `reveal_pulse.py`，
+    骨架目录 `check_reveal_pulse.py` 只是薄壳委托同一模块）。
+
+    判据与豁免见 `reveal_pulse.scan` docstring：显式 `immediateRender:false` 不报；
+    from 段无 opacity 或 opacity 不在 (0,1) 不报；变量选择器不猜。
+    无 `tl.fromTo`／`growLayer` 语句时记「本检查不适用」并非通过。
+
+    定档依据：落地当轮全仓 94 份项目 index.html 命中仅
+    某已交付横屏修订项目 26 处（真实缺陷、不重渲），其余 93 份项目与骨架 0 命中，无误杀存量；沿用
+    transition_occlusion 纪律定 ERROR 并登记进 RENDER_CRITICAL_CHECKS——
+    audit 模式只降 warning，存量审计不被阻断，render 模式对泄漏 HTML 硬阻断。
+
+    check_id: reveal_pulse。
+    """
+    print("\n[7k/12] Reveal pulse leak (hidden reveal overridden by immediateRender fromTo)")
+    if not html_path.exists():
+        r.error(f"HTML file not found: {html_path}", check_id="reveal_pulse")
+        return
+    try:
+        import reveal_pulse as _rp
+    except ImportError as _e:
+        r.error(f"入场脉冲泄漏检查未执行：reveal_pulse 模块取不回（{_e}）",
+                check_id="reveal_pulse")
+        return
+    content = html_path.read_text(encoding="utf-8")
+    report = _rp.scan(content)
+    leaks = report["leaks"]
+    stats = report["stats"]
+    r.counts["reveal_pulse"] = {**stats, "violations": len(leaks)}
+    for it in leaks:
+        r.error(
+            f"入场脉冲泄漏：{it['selector']} 在 L{it['first_line']} 已隐藏入场，"
+            f"L{it['line']} 又以 from opacity:{it['from_opacity']} 起默认 immediateRender "
+            f"的 tl.fromTo——构建期会覆盖 opacity:0，元素早于主体露出；"
+            f"修法：脉冲改用 tl.to／softPulse，或显式 immediateRender:false",
+            check_id="reveal_pulse")
+    if leaks:
+        return
+    if stats["fromto_calls"] == 0 and stats["grow_layer_calls"] == 0:
+        r.ok("无 tl.fromTo／growLayer 语句（本检查不适用）", check_id="reveal_pulse")
+        return
+    r.ok(
+        f"入场脉冲扫描 {stats['fromto_calls']} 条 fromTo / "
+        f"{stats['grow_layer_calls']} 条 growLayer，隐藏目标 "
+        f"{stats['hidden_targets']} 个，无泄漏",
+        check_id="reveal_pulse")
+
+
 def check_text_punctuation(html_path: Path, r: PreflightResult):
     """CRITICAL (文本级): 画面文本中文语境夹半角标点（半角引号为主要形态）。
 
@@ -4023,6 +4086,7 @@ def main():
     check_text_punctuation(html_path, r)
     check_scene_insert(html_path, r)
     check_transition_occlusion(html_path, r)
+    check_reveal_pulse(html_path, r)
     check_visual_form(html_path, cfg or pre_cfg, config_path, r)
     check_emphasis_forms(html_path, cfg or pre_cfg, config_path, r)
     check_scene_root_selectors(html_path, r)

@@ -28656,6 +28656,9 @@ class RegressionTestRunner:
             test_timeline_driver_and_missing_asset_gate,
             test_a3_cue_intent_evidence_and_match_contract,
             test_a4_observation_cost_and_retry_reuse,
+            test_reveal_pulse_leak_gate,
+            test_skeleton_cue_declarations_contract,
+            test_choreography_cue_at_declarations,
         ]
         self.results = []
     
@@ -42139,6 +42142,331 @@ def test_timeline_driver_and_missing_asset_gate() -> RegressionTestCase:
     except Exception as e:
         import traceback
         tc.mark_failed("timeline_driver_and_missing_asset_gate error: " + str(e) + "\n"
+                       + traceback.format_exc())
+    return tc
+
+
+def test_reveal_pulse_leak_gate() -> RegressionTestCase:
+    """用例165：预检 7k 入场脉冲泄漏判据（2026-12-20 横屏修订 01 复盘）。
+
+    存在理由：GSAP fromTo 默认 immediateRender:true，同目标先隐藏入场（fromTo
+    opacity<=0.05 或 growLayer）后，再写默认 immediateRender 的脉冲 fromTo
+    （from opacity∈(0,1)）会在构建期把初态改成该值，覆盖 reveal 的 opacity:0，
+    造成说明行/卡片早于主体露出。预览采样量不到构建期覆盖，只有看片才暴露。
+    本用例锁：干净 PASS／泄漏点名选择器与行号／immediateRender:false 不报／
+    growLayer 隐藏后被覆盖也报／无 GSAP 非时间轴不误报／判定阈值边界／
+    main 接线与 render 阻断、audit 降 warning／骨架自查脚本只做单源委托。
+    """
+    tc = RegressionTestCase(
+        "reveal_pulse_leak_gate",
+        "验证入场脉冲泄漏判据、豁免与阈值边界、预检接线与骨架脚本单源委托"
+    )
+    try:
+        import ast
+        import preflight_check as pf
+        import reveal_pulse as rp
+
+        def run(body):
+            html = "<html><body><div id='root'></div><script>\n" + body + "\n</script></body></html>"
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "index.html"
+                p.write_text(html, encoding="utf-8")
+                r = pf.PreflightResult(mode="render")
+                pf.check_reveal_pulse(p, r)
+                return r, html
+
+        # ── A. 干净：隐藏入场后无脉冲覆盖 ──
+        clean = ('tl.fromTo("#a",{opacity:0},{opacity:1},T.s1);\n'
+                 'tl.to("#a",{scale:1.03,duration:0.4},T.s1+3);')
+        r, _ = run(clean)
+        tc.assert_equal(len(r.errors), 0, "A1 干净 HTML 无 ERROR")
+        tc.assert_equal(r.counts["reveal_pulse"]["violations"], 0, "A1b 泄漏计数 0")
+        tc.assert_equal(r.counts["reveal_pulse"]["fromto_calls"], 1,
+                        "A1c 计数自报 fromTo 1 条（真跑过，非空跑）")
+
+        # ── B. 泄漏（fromTo 0.7）：点名选择器与行号 ──
+        leak = ('tl.fromTo("#a",{opacity:0},{opacity:1},T.s1);\n'
+                'tl.fromTo("#a",{opacity:0.7},{opacity:1},T.s1+2);')
+        r, html_leak = run(leak)
+        tc.assert_equal(len(r.errors), 1, "B1 泄漏判 ERROR 恰一条")
+        tc.assert_equal(r.counts["reveal_pulse"]["violations"], 1, "B1b 泄漏计数自报 1")
+        first_hidden_line = html_leak.count("\n", 0, html_leak.index("opacity:0")) + 1
+        leak_line = html_leak.count("\n", 0, html_leak.index("opacity:0.7")) + 1
+        err0 = r.errors[0] if r.errors else ""
+        tc.assert_true("#a" in err0 and f"L{leak_line}" in err0
+                       and f"L{first_hidden_line}" in err0,
+                       f"B2 错误点名选择器与前后行号（现得：{err0}）")
+        rep = rp.scan(html_leak)
+        first_leak = rep["leaks"][0] if rep["leaks"] else {}
+        tc.assert_equal(first_leak.get("selector"), "#a", "B3 扫描件 selector 为 #a")
+        tc.assert_equal(first_leak.get("line"), leak_line, "B3b 扫描件 line 为泄漏语句行")
+
+        # ── C. 显式 immediateRender:false 不报（to 段 / from 段两写法） ──
+        r, _ = run('tl.fromTo("#a",{opacity:0},{opacity:1},T.s1);\n'
+                   'tl.fromTo("#a",{opacity:0.7},{opacity:1,immediateRender:false},T.s1+2);')
+        tc.assert_equal(len(r.errors), 0, "C1 to 段显式 immediateRender:false 不报")
+        r, _ = run('tl.fromTo("#a",{opacity:0},{opacity:1},T.s1);\n'
+                   'tl.fromTo("#a",{opacity:0.7,immediateRender:false},{opacity:1},T.s1+2);')
+        tc.assert_equal(len(r.errors), 0, "C2 from 段显式 immediateRender:false 不报")
+
+        # ── D. growLayer 隐藏后被 fromTo 覆盖也报；growLayer 本身不成隐藏目标不误报 ──
+        r, _ = run('growLayer("#s2-l1",T.s2+1.6);\n'
+                   'tl.fromTo("#s2-l1",{opacity:0.7},{opacity:1},T.s2+5);')
+        tc.assert_equal(len(r.errors), 1, "D1 growLayer 隐藏后被 fromTo 0.7 覆盖判 ERROR")
+        tc.assert_true("#s2-l1" in (r.errors[0] if r.errors else ""), "D1b growLayer 泄漏点名目标")
+        tc.assert_equal(r.counts["reveal_pulse"]["grow_layer_calls"], 1,
+                        "D1c growLayer 调用计数 1")
+        r, _ = run('tl.fromTo("#b",{opacity:0.7},{opacity:1},T.s1);')
+        tc.assert_equal(len(r.errors), 0, "D2 未先隐藏的 fromTo 0.7（淡出后入不算覆盖）不报")
+
+        # ── E. 无 GSAP／非时间轴页面不误报 ──
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "index.html"
+            p.write_text("<html><body><div id='x'>静态页</div><script>console.log(1);</script></body></html>",
+                         encoding="utf-8")
+            r = pf.PreflightResult(mode="render")
+            pf.check_reveal_pulse(p, r)
+        tc.assert_equal(len(r.errors), 0, "E1 无 GSAP 非时间轴页面不误报")
+        tc.assert_true(r.counts["reveal_pulse"]["fromto_calls"] == 0
+                       and r.counts["reveal_pulse"]["violations"] == 0,
+                       "E1b 无 fromTo 时自报计数 0（不适用而非伪通过）")
+        with tempfile.TemporaryDirectory() as td:
+            r = pf.PreflightResult(mode="render")
+            pf.check_reveal_pulse(Path(td) / "missing.html", r)
+        tc.assert_equal(len(r.errors), 1, "E2 HTML 缺失判 ERROR（取数断链不静默）")
+
+        # ── F. 阈值边界：opacity<=0.05 才算隐藏入场 ──
+        r, _ = run('tl.fromTo("#h",{opacity:0.05},{opacity:1},1);\n'
+                   'tl.fromTo("#h",{opacity:0.7},{opacity:1},2);')
+        tc.assert_equal(len(r.errors), 1, "F1 opacity:0.05 计入隐藏入场，后续 0.7 报泄漏")
+        r, _ = run('tl.fromTo("#h",{opacity:0.06},{opacity:1},1);\n'
+                   'tl.fromTo("#h",{opacity:0.7},{opacity:1},2);')
+        tc.assert_equal(len(r.errors), 0, "F2 opacity:0.06 不算隐藏入场，不报")
+        r, _ = run('tl.fromTo("#h",{opacity:0},{opacity:1},1);\n'
+                   'tl.fromTo("#h",{opacity:1},{opacity:1},2);')
+        tc.assert_equal(len(r.errors), 0, "F3 后续 from opacity:1 不在 (0,1) 不报")
+
+        # ── G. 预检接线与阻断档位 ──
+        src = (Path(__file__).parent / "preflight_check.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        main_fn = next(n for n in ast.walk(tree)
+                       if isinstance(n, ast.FunctionDef) and n.name == "main")
+        called = {n.func.id for n in ast.walk(main_fn)
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        tc.assert_true("check_reveal_pulse" in called, "G1 main() 接线在位")
+        tc.assert_true("reveal_pulse" in pf.RENDER_CRITICAL_CHECKS,
+                       "G2 check_id 已登记 RENDER_CRITICAL_CHECKS（audit 降级面覆盖）")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "index.html"
+            p.write_text("<html><body><script>\n" + leak + "\n</script></body></html>",
+                         encoding="utf-8")
+            ra = pf.PreflightResult(mode="audit")
+            pf.check_reveal_pulse(p, ra)
+        tc.assert_true(len(ra.errors) == 0 and len(ra.warnings) == 1,
+                       "G3 audit 档降 warning（render 档才阻断）")
+
+        # ── H. 单源：骨架脚本只做薄壳委托，不内置第二份判据 ──
+        shared = Path(__file__).parent / "reveal_pulse.py"
+        tc.assert_true(shared.is_file(), "H0 共享模块 reveal_pulse.py 在位")
+        wrapper = (Path(__file__).parent.parent.parent / "AI视频制作工作流模板" / "平台化筹备"
+                   / "版式骨架" / "01_知识原理讲解" / "check_reveal_pulse.py")
+        if wrapper.is_file():
+            wsrc = wrapper.read_text(encoding="utf-8")
+            tc.assert_true("reveal_pulse" in wsrc and "CALL_RE" not in wsrc
+                           and "def scan" not in wsrc,
+                           "H1 骨架脚本仅委托共享模块，不复制扫描实现")
+            skel_html = wrapper.with_name("index.html")
+            if skel_html.is_file():
+                rep_skel = rp.scan(skel_html.read_text(encoding="utf-8"))
+                tc.assert_equal(len(rep_skel["leaks"]), 0,
+                                "H2 骨架 index.html 扫描 0 泄漏")
+        tc.mark_passed()
+    except Exception as e:
+        import traceback
+        tc.mark_failed("reveal_pulse_leak_gate error: " + str(e) + "\n"
+                       + traceback.format_exc())
+    return tc
+
+
+def test_skeleton_cue_declarations_contract() -> RegressionTestCase:
+    """用例166：版式 01 骨架词级 CUE 声明与 CUE-MAP 契约（零成本静态面）。
+
+    锁定骨架示例（s1 流程 / s3 对比条 / s5 要点数字）的声明—旁白—对齐夹具—CUE-MAP
+    四者同源：锚词在示例旁白归一化文本里唯一且全匹配、解析全为 char 档且时刻与
+    写盘 CUE-MAP 逐条相等、CUE-MAP 无覆盖、预检 check_cue_declarations 通过；
+    同时验证 CUE 采样窗不落场首/场尾（避免预览判 UNTESTED）。模板未随发布面导出时
+    只允许发生在发布仓面。
+    """
+    tc = RegressionTestCase(
+        "skeleton_cue_declarations_contract",
+        "验证版式 01 骨架 CUE 声明/旁白/夹具/CUE-MAP 同源与零成本预览静态契约"
+    )
+    try:
+        import preflight_check as pf
+        import cue_resolve as cr
+
+        skel = (Path(__file__).parent.parent.parent
+                / "AI视频制作工作流模板" / "平台化筹备" / "版式骨架" / "01_知识原理讲解")
+        html_path = skel / "index.html"
+        if not html_path.is_file():
+            tc.assert_equal(export_repo_face(tc), "published",
+                            "I0 骨架目录取不到只允许发生在发布仓面（平台化筹备不导出）")
+        else:
+            html = html_path.read_text(encoding="utf-8")
+            narration = json.loads((skel / "narration.json").read_text(encoding="utf-8"))
+            manifest = json.loads((skel / "example_manifest.json").read_text(encoding="utf-8"))
+            tc.assert_true((skel / "example_config.json").is_file(),
+                           "I1 示例配置在位（零成本预览入口）")
+            decls = cr.scan_cue_declarations(html)
+            tc.assert_equal(len(decls), 19,
+                            "I2 骨架 CUE 声明 19 条（s1 6 / s3 4 / s5 9）")
+            tc.assert_equal(sorted({d["scene_id"] for d in decls}), ["s1", "s3", "s5"],
+                            "I2b 声明覆盖 s1/s3/s5 三个代表性场")
+            actions = [d.get("action") for d in decls]
+            tc.assert_true(actions.count("reveal") == 17 and actions.count("emphasis") == 2
+                           and all(a in cr.CUE_ACTIONS for a in actions),
+                           f"I2c 动作取值合法且关键高亮为 emphasis（现得 {actions}）")
+
+            parsed = cr.parse_cue_map(html)
+            tc.assert_true(parsed["has_block"] and not parsed["problems"],
+                           f"I3 CUE-MAP 定界块在位且解析无异常：{parsed['problems'][:3]}")
+            decl_keys = sorted(f"{d['scene_id']}:{d['cue']}" for d in decls)
+            tc.assert_equal(sorted(parsed["entries"].keys()), decl_keys,
+                            "I3b 写盘 CUE-MAP 键集合与静态声明集合逐键一致")
+            tc.assert_equal(cr.find_cue_map_overwrites(html), [],
+                            "I4 CUE-MAP 无后续覆盖/清空")
+
+            scenes_by_id = {str(s.get("scene_id")): s for s in manifest.get("scenes", [])}
+            nar_by_id = {cr.normalize_scene_id(s.get("scene_id")):
+                         cr.normalize(str(s.get("narration") or "")) for s in narration.get("scenes", [])}
+            bad_unique, bad_resolve, bad_t, bad_window = [], [], [], []
+            for d in decls:
+                sid, cue = d["scene_id"], d["cue"]
+                phrase = d["match"] if d.get("match") is not None else cue
+                needle = cr.normalize(phrase)
+                if nar_by_id.get(cr.normalize_scene_id(sid), "").count(needle) != 1:
+                    bad_unique.append(f"{sid}:{cue}->{phrase}")
+                rec = cr.lookup_scene(scenes_by_id, sid)
+                if rec is None:
+                    bad_resolve.append(f"{sid}:{cue}(无记录)")
+                    continue
+                r = cr.resolve_cue(phrase, norm=rec.get("norm"), chars=rec.get("chars"),
+                                   sentences=rec.get("sentences"))
+                if r["status"] != cr.PASS or r.get("anchor") != cr.ANCHOR_CHAR \
+                        or r.get("matched_ratio") != 1.0:
+                    bad_resolve.append(f"{sid}:{cue}:{r['status']}/{r.get('anchor')}")
+                written = parsed["entries"].get(f"{sid}:{cue}", {}).get("t")
+                if written is None or r.get("t") is None or abs(written - r["t"]) > 0.001:
+                    bad_t.append(f"{sid}:{cue}")
+                if r.get("t") is None or r["t"] <= 0.15 or r["t"] + 0.35 >= 20.0:
+                    bad_window.append(f"{sid}:{cue}:t={r.get('t')}")
+            tc.assert_equal(bad_unique, [], f"I5 锚词在示例旁白归一化文本中唯一：{bad_unique}")
+            tc.assert_equal(bad_resolve, [], f"I5b 锚词全部解析为 char 档全匹配：{bad_resolve}")
+            tc.assert_equal(bad_t, [], f"I5c 写盘 CUE-MAP 时刻与夹具重放逐条相等：{bad_t}")
+            tc.assert_equal(bad_window, [], f"I5d CUE 采样窗不落场首/场尾：{bad_window}")
+
+            r = pf.PreflightResult(mode="render")
+            pf.check_cue_declarations(html_path, {"scenes": narration.get("scenes", [])}, r)
+            tc.assert_equal(r.errors, [], "I6 预检 check_cue_declarations 通过无 ERROR")
+            tc.assert_equal(r.warnings, [], "I6b CUE 消费面无未引用键 WARN")
+            tc.assert_equal(cr.find_cue_map_overwrites(html), [],
+                            "I6c 预检同链覆盖扫描仍 0 命中")
+        tc.mark_passed()
+    except Exception as e:
+        import traceback
+        tc.mark_failed("skeleton_cue_declarations_contract error: " + str(e) + "\n"
+                       + traceback.format_exc())
+    return tc
+
+
+def test_choreography_cue_at_declarations() -> RegressionTestCase:
+    """用例167：编排描述面识别 `var x = cueAt('sN','词',兜底)` 具名变量锚（2026-12-20）。
+
+    存在理由：版式 01 骨架把词级 cue 时刻先落到具名变量（c3r1 / c3r1+0.15）再传给
+    tl.*，旧解析只认写在实参里的 `T.sN + cue(...)`，骨架实测 cue 锚恒 0 条、
+    resolved/fallback 全 0（22 条变量锚整批落进 unparsed）。本用例锁：键命中按
+    CUE-MAP 落位计 resolved／键缺回退兜底表达式计 fallback／两者皆无或兜底跨场
+    一律 unparsed／尾随偏移生效／CUE-MAP 缺席回退值真进覆盖／骨架实测 13 条。
+    """
+    tc = RegressionTestCase(
+        "choreography_cue_at_declarations",
+        "验证编排描述面识别 cueAt 具名变量锚的三态解析、尾随偏移与骨架实测读数"
+    )
+    try:
+        import choreography_profile as ch
+
+        def _fixture(body):
+            html = ('<html><body data-duration="20"><script>\n'
+                    'var T = { s1: 0.0, s2: 10.0 };\n' + body + '\n</script></body></html>')
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "index.html"
+                p.write_text(html, encoding="utf-8")
+                return ch.measure(p)
+
+        STMTS = (
+            'var cA = cueAt("s1","做法 A", T.s1+sceneWindow(1)*1.25);\n'
+            'tl.fromTo("#a",{opacity:0},{opacity:1,duration:0.5},cA);\n'
+            'var cB = cueAt("s1","缺键有兜底", T.s1+sceneWindow(1)*0.5);\n'
+            'tl.fromTo("#b",{opacity:0},{opacity:1,duration:0.5},cB);\n'
+            'var cC = cueAt("s1","缺键无兜底");\n'
+            'tl.fromTo("#c",{opacity:0},{opacity:1,duration:0.5},cC);\n'
+            'tl.fromTo("#d",{opacity:0},{opacity:1,duration:0.5},T.s1+1);\n'
+            'tl.to("#e",{opacity:1,duration:0.5},cA+0.25);\n'
+            'var cX = cueAt("s1","缺键跨场兜底", T.s2+1);\n'
+            'tl.to("#g",{opacity:1,duration:0.5},cX);\n'
+            'tl.to("#f",{opacity:1,duration:0.5},onAt);\n'
+            'tl.fromTo("#h",{opacity:0},{opacity:1,duration:0.5},T.s1+4);\n'
+            'tl.fromTo("#i",{opacity:0},{opacity:1,duration:0.5},T.s1+6);\n'
+        )
+        mm = _fixture('var C = { "s1:做法 A": 2.0, "s1:相差": 4.0 };\n' + STMTS)
+        tc.assert_equal([mm.get("tweens_cue_resolved"), mm.get("tweens_cue_fallback"),
+                         mm.get("tweens_unparsed"), mm.get("tweens_variable_anchor")],
+                        [2, 1, 3, 1],
+                        "A1 具名 cueAt 变量锚三态各记各的：键命中 2／键缺兜底 1／"
+                        "无兜底·跨场兜底·非 cue 变量共 3（变量锚单计不混入）")
+        _ps_m = {s["scene"]: s for s in mm.get("per_scene", [])}
+        tc.assert_equal([mm.get("tweens_out_of_window"),
+                         _ps_m.get("s1", {}).get("coverage_advance"),
+                         _ps_m.get("s2", {}).get("coverage_advance")],
+                        [0, 0.275, 0.0],
+                        "A2 键命中取 CUE-MAP 时刻（cA=2.0 而非兜底 12.5），尾随 +0.25 生效"
+                        "（s1=[1,1.5]∪[2,2.75]∪[4,4.5]∪[5,5.5]∪[6,6.5]=0.275）")
+        tc.assert_equal(mm.get("cue_map_entries"), 2, "A3 CUE-MAP 仍只认含 ':' 的键")
+
+        mn = _fixture(STMTS)
+        tc.assert_equal([mn.get("tweens_cue_resolved"), mn.get("tweens_cue_fallback"),
+                         mn.get("tweens_unparsed"), mn.get("tweens_variable_anchor"),
+                         mn.get("cue_map_entries")],
+                        [0, 3, 3, 1, 0],
+                        "B1 CUE-MAP 整块缺席时全部回退兜底（3 条）并逐条计数，不读成 resolved")
+        _ps_n = {s["scene"]: s for s in mn.get("per_scene", [])}
+        tc.assert_equal([mn.get("tweens_out_of_window"),
+                         _ps_n.get("s1", {}).get("coverage_advance")],
+                        [2, 0.2],
+                        "B2 兜底值真进覆盖（cA/cA+0.25=12.5 越界计 out_of_window 2；"
+                        "s1=[1,1.5]∪[4,4.5]∪[5,5.5]∪[6,6.5]=0.2）")
+        tc.assert_equal((mn.get("cue_beats") or {}).get("count"), 0,
+                        "B3 CUE-MAP 缺席时节拍子面同样为 0 个 cue")
+
+        skel = (Path(__file__).parent.parent.parent
+                / "AI视频制作工作流模板" / "平台化筹备" / "版式骨架" / "01_知识原理讲解")
+        if not (skel / "index.html").is_file():
+            tc.assert_equal(export_repo_face(tc), "published",
+                            "S1 骨架目录取不到只允许发生在发布仓面")
+        else:
+            ms = ch.measure(skel / "index.html")
+            tc.assert_equal([ms.get("tweens_cue_resolved"), ms.get("tweens_cue_fallback"),
+                             ms.get("cue_map_entries")],
+                            [13, 0, 19],
+                            "S1 版式 01 骨架 13 条 tl 语句 cue 锚按 CUE-MAP 命中"
+                            "（此前恒 0 条）、回退 0、CUE-MAP 19 项")
+            line = ch.format_line(ms)
+            tc.assert_true("cue 锚 13 条" in line and "回退作者固定秒 0" in line,
+                           f"S2 编排读数行印出 cue 锚 13 条（现得：{line[:200]}）")
+        tc.mark_passed()
+    except Exception as e:
+        import traceback
+        tc.mark_failed("choreography_cue_at_declarations error: " + str(e) + "\n"
                        + traceback.format_exc())
     return tc
 
