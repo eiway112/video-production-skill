@@ -19,7 +19,14 @@
 
   "fact_types": ["spec", "mechanism", "case", "opinion"],
   "t1_required_types": ["mechanism"],
-  "_t1_required_types_note": "机理类断言（为什么/怎么起作用）必须有一手来源；参数值类允许两个 T2 互证——与本仓『用户是专业数值权威源』一致，product 参数可由 user_authority 承担。",
+  "_t1_required_types_note": "机理类断言（为什么/怎么起作用）必须有一手来源；参数值类允许两个 T2 互证——与本仓『用户是专业数值权威源』一致，product 参数可由 user_authority 承担。mechanism 的判定边界：只有『改变某条件、结果按可预测方向变化』的因果陈述才标 mechanism；工程判断、经验法则、误区提示、构造规定与术语定义不得标 mechanism（归 opinion／case／spec）。理由：本条 T1 门槛只挂在这个字段上，字段被用宽即门槛失去分辨力。2026-12-21 全仓回测（14 个项目／209 条事实）：mechanism 43 条，来源 T3×43、T1×0，状态 inferred×43、verified×0——旧门槛只在 status=verified 时生效，在存量项目上从未触发过；分诊见 过程产物/临时产物/_取证/20261221/机理层分诊批/机理断言分诊_43条.md。2026-12-22 启用 mechanism_allowed_tiers：非宽免的 mechanism 事实不论状态一律受来源面门槛约束，存量 43 条按 legacy_mechanism_grandfather 宽免。",
+
+  "mechanism_allowed_tiers": ["T1", "T2"],
+  "_mechanism_allowed_tiers_note": "机理类断言（t1_required_types 所列类型，不论 status）须至少 1 条本表所列等级来源，且 quote 在该等级来源快照中逐字命中——只命中低等级来源不算支撑。拿不到一手件的合法出路是改标为 opinion／case／spec 或补一手来源，不得以 T3 类推作机理断言。判据语义经用户 2026-12-22 确认（A 口径）。",
+
+  "legacy_mechanism_grandfather": [],
+  "legacy_mechanism_grandfather_dev_file": "../../config_dev/content_facts_grandfather.json",
+  "_legacy_mechanism_grandfather_note": "存量宽免名单本体住开发仓专用文件 legacy_mechanism_grandfather_dev_file（相对本判据文件的路径，位于 config_dev/——不导出公开仓）：9 个项目共 43 条 mechanism 事实列入，已交付不返工、不改写其 facts.json。名单含业务项目目录名，故不得写进本导出文件（2026-12-22 预扫 project_slug 命中 9 处后迁出）；本文件只保留中性指针与校验规则。作用域是项目级：名单外的任何 mechanism 事实（含存量项目新增的）一律受 mechanism_allowed_tiers 约束；project_name 缺省取台账所在目录名。每条须带 note（无声宽免＝把裁定藏起来）；名单与存量台账的覆盖一致性由回归用例170锁定。指针文件不在位时按空名单处理：公开仓无业务台账故正确，开发仓若缺件会因存量 T3 机制事实被拦而 loud 显形，不静默放行。",
 
   "statuses": ["verified", "inferred", "conflict", "undisclosed"],
   "statuses_requiring_notes": ["inferred", "conflict", "undisclosed"],

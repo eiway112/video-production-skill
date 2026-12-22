@@ -3546,7 +3546,8 @@ def check_content_facts(project_dir: Path, cfg: dict, r: PreflightResult):
 
     scenes = [(str(s.get("scene_id")), str(s.get("narration") or ""))
               for s in (cfg.get("scenes") or []) if isinstance(s, dict)]
-    res = _cf_gate.check(facts_path, scenes, rules, html_path=project_dir / "index.html")
+    res = _cf_gate.check(facts_path, scenes, rules, html_path=project_dir / "index.html",
+                         project_name=project_dir.name)
     counts = res["counts"]
     gsmod = _cf_gate.gs
 
@@ -3563,9 +3564,13 @@ def check_content_facts(project_dir: Path, cfg: dict, r: PreflightResult):
     if res["status"] == gsmod.PASS:
         visual = (f"／画面绑定 {counts['visual_rows_verified']}/{counts['visual_rows']} 行"
                   if counts.get("visual_bindings") else "")
+        mech = (f"／机制来源受检 {counts['mechanism_checked']} 条"
+                f"（存量宽免 {counts['mechanism_grandfathered']}）"
+                if counts.get("mechanism_checked") or counts.get("mechanism_grandfathered") else "")
         r.ok(f"事实台账自洽：来源 {counts['sources']}／事实 {counts['facts']}／"
              f"快照哈希 {counts['snapshots_verified']}／引文命中 {counts['quotes_verified']}／"
-             f"旁白数字 {counts['numbers_sourced']}/{counts['numbers_in_narration']} 有出处{visual}",
+             f"旁白数字 {counts['numbers_sourced']}/{counts['numbers_in_narration']} 有出处"
+             f"{mech}{visual}",
              check_id="content_facts")
 
 

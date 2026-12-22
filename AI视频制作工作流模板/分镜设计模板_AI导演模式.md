@@ -135,7 +135,7 @@
 机器会逐条裁：
 - 快照在盘且 `sha256` 与记录一致（**取证件被改、或登记错件，都判违规**）
 - `quote` 在快照里逐字命中（空白/换行差异不算改动）
-- `verified` 需 1×T1 或 2×T2；`type: mechanism`（讲"为什么/怎么起作用"）必须有 T1
+- `verified` 需 1×T1 或 2×T2；`type: mechanism`（讲"为什么/怎么起作用"）**不论 status** 须至少 1 条 T1/T2 来源，且 `quote` 在该等级来源快照里逐字命中（只命中 T3 来源不算支撑）；T3 类推请改标 `opinion`／`case`／`spec` 或补一手来源。2026-12-22 起生效；存量 43 条按项目+事实 id 列在 `content_facts_rules.json → legacy_mechanism_grandfather_dev_file` 指向的开发仓专用名单（住 `config_dev/`，不随公开仓导出）宽免不返工
 - `kind` 为 `social`/`media`/`forum` 的来源**不得标 T1**——把一条短视频当一手依据是这套判据最常见的自欺形态
 - **旁白里每个数字都必须出现在某条事实的 `numbers` 里**（序数"第 N"豁免）——这是唯一能自动圈出"这句没人给它出过处"的一条
 - `status` 为 `inferred`/`conflict`/`undisclosed` 必须写 `notes` 说明边界（没查清可以说，但必须说清没查清）
@@ -146,6 +146,8 @@
 - [ ] 每条 `verified` 都真有来源，且有引文可回查（没有引文更要写清 `notes`）
 - [ ] 快照是**原文**字节，不是截图转述、不是二手摘要
 - [ ] 台账改过之后重跑预检（台账在预检步指纹面上，改了会自动判 `inputs-changed`）
+- [ ] `type` 未被用宽：只有「改变某条件、结果按可预测方向变化」的因果陈述才标 `mechanism`；工程判断、经验法则、误区提示、构造规定与术语定义归 `opinion`／`case`／`spec`。边界判据住 `content_facts_rules.json → _t1_required_types_note`，本节不复述。**`mechanism` 是唯一被来源门槛挂住的类型，标宽即门槛失效**——2026-12-21 全仓回测存量 43 条机理断言 T1×0、verified×0，旧腿（只对 `verified` 生效）从未触发；2026-12-22 起新腿 `mechanism_allowed_tiers` 对非宽免 mechanism 事实不论状态生效，T3-only 直接 FAIL 并点名改标或补证
+- [ ] 每条 `mechanism` 断言在分镜阶段写出一句「换条件预测」（把 X 改成 Y，结果往哪个方向变）。**写不出即该条不是机理**，按上一条改标；写得出但与既有台账结论对撞的，先查清谁错再定稿。2026-12-21 起草《声学机理卡 v0.1》时该栏抓出一处方向写反的预测（劲度控制区），即此条存在理由
 
 ### 画面绑定 `visual_bindings`（可选 · 声明即硬判）
 

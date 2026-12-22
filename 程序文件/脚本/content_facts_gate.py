@@ -58,6 +58,36 @@ def load_rules(path=None) -> dict:
     if not isinstance(vms, dict) or not all(
             isinstance(vms.get(k), int) and vms[k] > 0 for k in ("t1", "else_t2")):
         raise RulesBroken("verified_min_sources 缺 t1/else_t2 正整数")
+    mat = rules.get("mechanism_allowed_tiers")
+    if not isinstance(mat, list) or not mat:
+        raise RulesBroken("mechanism_allowed_tiers 缺失或为空表（空表＝机理来源腿永不成立）")
+    unknown = [t for t in mat if t not in rules["tiers"]]
+    if unknown:
+        raise RulesBroken(f"mechanism_allowed_tiers 含未知等级：{unknown}")
+    gf = rules.get("legacy_mechanism_grandfather")
+    if not isinstance(gf, list):
+        raise RulesBroken("legacy_mechanism_grandfather 缺失或不是列表（无宽免须显式写 []）")
+    gf_file = rules.get("legacy_mechanism_grandfather_dev_file")
+    if not isinstance(gf_file, str) or not gf_file.strip():
+        raise RulesBroken("判据缺 legacy_mechanism_grandfather_dev_file（开发仓宽免文件相对路径）")
+    dev_gf_path = (p.parent / gf_file).resolve()
+    if dev_gf_path.is_file():
+        try:
+            dev_doc = json.loads(dev_gf_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            raise RulesBroken(f"开发仓宽免文件不可解析：{dev_gf_path} ({e})")
+        dev_list = dev_doc.get("legacy_mechanism_grandfather") if isinstance(dev_doc, dict) else None
+        if not isinstance(dev_list, list):
+            raise RulesBroken(f"开发仓宽免文件缺 legacy_mechanism_grandfather 列表：{dev_gf_path}")
+        gf = list(gf) + dev_list
+    for i, e in enumerate(gf):
+        if (not isinstance(e, dict) or not str(e.get("project") or "").strip()
+                or not isinstance(e.get("facts"), list) or not e["facts"]
+                or not str(e.get("note") or "").strip()):
+            raise RulesBroken(
+                f"legacy_mechanism_grandfather[{i}] 缺 project/facts/note"
+                "（无声宽免＝把裁定藏起来）")
+    rules["legacy_mechanism_grandfather"] = gf
     return rules
 
 
@@ -272,8 +302,10 @@ def _check_visual_bindings(ledger: dict, html_path, field: str, counts: dict):
     return violations, []
 
 
-def check(facts_path: Path, narration_scenes, rules: dict, html_path=None) -> dict:
+def check(facts_path: Path, narration_scenes, rules: dict, html_path=None,
+          project_name=None) -> dict:
     """裁定入口。narration_scenes: [(scene_id, narration_text)]；html_path 供视觉绑定核对。
+    project_name 供存量宽免名单匹配，缺省取台账所在目录名。
 
     返回 {status, violations[], untested[], counts{}}；status 用 _gate_status 四态。
     """
@@ -281,7 +313,8 @@ def check(facts_path: Path, narration_scenes, rules: dict, html_path=None) -> di
     counts = {"sources": 0, "facts": 0, "snapshots_verified": 0,
               "quotes_verified": 0, "numbers_in_narration": 0,
               "numbers_sourced": 0, "visual_bindings": 0,
-              "visual_rows": 0, "visual_rows_verified": 0}
+              "visual_rows": 0, "visual_rows_verified": 0,
+              "mechanism_checked": 0, "mechanism_grandfathered": 0}
     facts_path = Path(facts_path)
     if not facts_path.is_file():
         return {"status": gs.NOT_APPLICABLE, "violations": [],
@@ -351,6 +384,14 @@ def check(facts_path: Path, narration_scenes, rules: dict, html_path=None) -> di
         src_by_id[sid] = s
 
     # —— 事实：字段齐全 / 来源存在 / 等级充分 / 引文命中 / 状态有说明 ——
+    grandfather = {}
+    for e in rules.get("legacy_mechanism_grandfather") or []:
+        proj = str(e.get("project") or "").strip()
+        if proj:
+            grandfather.setdefault(proj, set()).update(
+                str(x) for x in (e.get("facts") or []))
+    scope = str(project_name or facts_path.parent.name)
+    grandfathered_ids = grandfather.get(scope, set())
     numbers_sourced = set()
     for i, f in enumerate(facts):
         if not isinstance(f, dict):
@@ -398,13 +439,39 @@ def check(facts_path: Path, narration_scenes, rules: dict, html_path=None) -> di
             violations.append(f"事实 {fid} 状态为 {status}，必须写 notes 说明边界")
 
         quote = f.get("quote")
+        qn = _norm_quote(str(quote)) if quote else ""
+        hit = bool(qn) and any(qn in _norm_quote(s.get("_text", "")) for s in used)
         if quote:
-            qn = _norm_quote(str(quote))
-            hit = any(qn and qn in _norm_quote(s.get("_text", "")) for s in used)
             if hit:
                 counts["quotes_verified"] += 1
             else:
                 violations.append(f"事实 {fid} 的引文在其来源快照里找不到：{str(quote)[:40]}…")
+
+        # 机理类来源面（2026-12-22）：旧门槛 t1_required_types 只在 status=verified 时
+        # 生效，存量 43 条 mechanism 全 inferred/T3 从未触发过一次。现对非宽免的机理类
+        # 断言（不论状态）要求至少 1 条 mechanism_allowed_tiers 来源，且 quote 在该来源
+        # 快照逐字命中；拿不到一手件的合法出路是改标 opinion/case/spec，不是以 T3 类推。
+        if ftype in rules.get("t1_required_types", []):
+            if fid in grandfathered_ids:
+                counts["mechanism_grandfathered"] += 1
+            else:
+                counts["mechanism_checked"] += 1
+                allowed = rules["mechanism_allowed_tiers"]
+                high = [s for s in used if s.get("tier") in allowed]
+                if not high:
+                    tiers_now = "/".join(sorted({str(s.get("tier")) for s in used})) or "无"
+                    violations.append(
+                        f"事实 {fid} 是 {ftype} 类断言，须至少有 1 条 {'/'.join(allowed)} 来源"
+                        f"（现有：{tiers_now}）——拿不到一手件请改标为 opinion/case/spec "
+                        "或补一手来源，不得以 T3 类推作机理断言")
+                elif not quote:
+                    violations.append(
+                        f"事实 {fid} 是 {ftype} 类断言，须写 quote 并在 "
+                        f"{'/'.join(allowed)} 来源快照中逐字命中")
+                elif hit and not any(qn in _norm_quote(s.get("_text", "")) for s in high):
+                    violations.append(
+                        f"事实 {fid} 是 {ftype} 类断言，引文未在 {'/'.join(allowed)} 来源快照中"
+                        "逐字命中（只命中低等级来源不算支撑）")
 
         for n in (f.get(rules["number_claim_field"]) or []):
             numbers_sourced.add(_canon_number(n))

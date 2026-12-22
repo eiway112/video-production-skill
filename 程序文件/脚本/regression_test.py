@@ -1636,6 +1636,10 @@ def test_quality_config_fingerprint_invalidation() -> RegressionTestCase:
                 runner.output_file = tmpdir / "test_proj.mp4"
                 runner.gate_mode = "render"
                 runner.quick_fix = False
+                # 用例168 在位性哨兵：成片封存在候选位，postprocess 缓存复用前提才成立
+                _cand = runner._staged_media()
+                _cand.parent.mkdir(parents=True, exist_ok=True)
+                _cand.write_bytes(b"\x00")
 
                 # 1. 指纹输入登记了质量配置与主执行脚本（克制原则：只登真实消费）
                 pp = runner._step_inputs("postprocess")
@@ -5219,6 +5223,10 @@ def test_step_fingerprint_binds_real_inputs() -> RegressionTestCase:
                 runner.gate_mode = "render"
                 runner.video_type = ""
                 runner.quick_fix = False
+                # 用例168 在位性哨兵：成片封存在候选位，postprocess 缓存复用前提才成立
+                _cand = runner._staged_media()
+                _cand.parent.mkdir(parents=True, exist_ok=True)
+                _cand.write_bytes(b"\x00")
 
                 # ── ③ 输入项必须绑定生产者真实写盘点 ──
                 for step in ("timeline", "preview", "postprocess"):
@@ -6450,6 +6458,12 @@ def test_publish_gate_drift_baseline() -> RegressionTestCase:
             for rel, data in files.items():
                 put(base, rel, data)
             sp.run(["git", "add", "-A"], cwd=str(base), check=True, capture_output=True)
+            # 提交态基准（2026-12-22）：--drift 开发仓侧读 HEAD 字节，夹具仓须有提交
+            # （空仓 files={} 无内容可提交，跳过——发布仓 tracked 为空自行走未测分支）
+            if files:
+                sp.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@local",
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture init"],
+                       cwd=str(base), check=True, capture_output=True)
             return base
 
         def terms_with(doc):
@@ -6542,6 +6556,53 @@ def test_publish_gate_drift_baseline() -> RegressionTestCase:
             tc.assert_equal(rf["verdict"], "PASS", f"B6c 夹具路径应被豁免（{rf.get('reason','')}）")
             tc.assert_true(fx_path in [e["path"] for e in rf["exempted_native"]],
                            "B6d {FIXTURE_NAMES} 真的展开成配置里的夹具名")
+
+            # ── F 提交态基准（2026-12-22）：开发仓工作树未提交改动不改写裁定 ──
+            put(dev, "same.py", b"x = 1  # parallel session WIP\n")
+            r_wip = peg.run_drift(str(pub), str(dev), terms_path=tp)
+            tc.assert_equal(r_wip["verdict"], "PASS",
+                            "F1 开发仓工作树未提交改动不进裁定（提交态基准下后置 drift 仍可达 0）")
+            tc.assert_equal([d["path"] for d in r_wip.get("dev_worktree_dirty", [])],
+                            ["same.py"],
+                            "F2 工作树与 HEAD 的差异作为第二读数点名（只登记，不是静默忽略）")
+            tc.assert_equal(r_wip["compared"], 3, "F2b 第二读数不影响 compared 计数")
+            import contextlib as _cl2
+            import io as _io2
+            _bw = _io2.StringIO()
+            with _cl2.redirect_stdout(_bw):
+                peg.print_drift_report(r_wip)
+            tc.assert_true("DEV-WORKTREE same.py" in _bw.getvalue(),
+                           "F2c 报告打印第二读数（读者能看到工作树有并行改动）")
+            # 提交态本身不同仍须抓到：把改动提交进 dev HEAD → FAIL
+            put(dev, "same.py", b"x = 1  # committed change\n")
+            sp.run(["git", "add", "-A"], cwd=str(dev), check=True, capture_output=True)
+            sp.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@local",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "drift"],
+                   cwd=str(dev), check=True, capture_output=True)
+            r_head = peg.run_drift(str(pub), str(dev), terms_path=tp)
+            tc.assert_equal(r_head["verdict"], "FAIL",
+                            "F3 提交态内容不同仍判漂移（基准移到 HEAD，不是放水）")
+            tc.assert_equal([d["path"] for d in r_head["drift"]], ["same.py"],
+                            "F3b 提交态漂移点名到具体路径")
+            tc.assert_equal(r_head.get("dev_worktree_dirty"), [],
+                            "F3c 工作树与 HEAD 一致时第二读数为空")
+            # 还原 dev 到干净态（HEAD 与工作树都回到原字节），供后续注入用例继续用
+            put(dev, "same.py", b"x = 1\n")
+            sp.run(["git", "add", "-A"], cwd=str(dev), check=True, capture_output=True)
+            sp.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@local",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "restore"],
+                   cwd=str(dev), check=True, capture_output=True)
+            # F4 开发仓 HEAD 取不到（仅暂存新增未提交）→ 未测并点名，不得拿工作树顶替
+            pub_f4 = mkrepo(Path(td) / "pub_f4", {"ghost.py": b"g = 1\n"})
+            dev_f4 = mkrepo(Path(td) / "dev_f4", {"other.py": b"o = 1\n"})
+            put(dev_f4, "ghost.py", b"g = 1\n")
+            sp.run(["git", "add", "ghost.py"], cwd=str(dev_f4), check=True, capture_output=True)
+            r_f4 = peg.run_drift(str(pub_f4), str(dev_f4), terms_path=tp)
+            tc.assert_equal(r_f4["verdict"], "UNTESTED",
+                            "F4 开发仓 HEAD 无此路径判未测（不得拿未提交工作树顶替提交态）")
+            tc.assert_true(any("ghost.py" in u and "HEAD" in u for u in r_f4["untested"]),
+                           "F4b 未测文案点名对象与成因")
+            tc.assert_equal(r_f4["compared"], 0, "F4c 未测对象不计入 compared")
 
             # 注入两类缺陷：内容漂移 + 未登记多出
             put(pub, "same.py", b"x = 1  # tampered\n")
@@ -28659,6 +28720,9 @@ class RegressionTestRunner:
             test_reveal_pulse_leak_gate,
             test_skeleton_cue_declarations_contract,
             test_choreography_cue_at_declarations,
+            test_postprocess_cache_slot_in_place_sentinel,
+            test_ci_gate_machine_readable_conclusion,
+            test_mechanism_source_tier_gate,
         ]
         self.results = []
     
@@ -42467,6 +42531,328 @@ def test_choreography_cue_at_declarations() -> RegressionTestCase:
     except Exception as e:
         import traceback
         tc.mark_failed("choreography_cue_at_declarations error: " + str(e) + "\n"
+                       + traceback.format_exc())
+    return tc
+
+
+def test_postprocess_cache_slot_in_place_sentinel() -> RegressionTestCase:
+    """用例168：postprocess 缓存命中的成片在位性哨兵（2026-12-22）。
+
+    存在理由（待优化项）：输入未变即放行缓存，但成片可能已被合法归档/移走到
+    候选位与槽位都不在位，旧形制要迟到 completion_report 才暴露。本用例锁：
+    两者皆缺席 → delivery-media-missing 且 _can_skip=False；候选在位 → 复用；
+    只有槽位在位（已发布形制）→ 复用；归档后（两者皆无）→ 再次失效。
+    """
+    tc = RegressionTestCase(
+        "postprocess_cache_slot_in_place_sentinel",
+        "验证 postprocess 缓存命中要求候选位或交付槽位至少一件成片在位"
+    )
+    try:
+        import contextlib
+        import io
+        script_dir = Path(__file__).parent
+        if str(script_dir) not in sys.path:
+            sys.path.insert(0, str(script_dir))
+        _pr = _safe_import_pipeline_runner()
+        PipelineRunner, PipelineState = _pr.PipelineRunner, _pr.PipelineState
+
+        saved_config_dir = _pr.CONFIG_DIR
+        saved_output_dir = _pr.OUTPUT_DIR
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmpdir = Path(tmpdir)
+                quality_dir = tmpdir / "quality"
+                quality_dir.mkdir(parents=True)
+                (quality_dir / "audio_sync_rules.json").write_text(
+                    json.dumps({"alignment": {"silence_db": -38}}), encoding='utf-8')
+                (quality_dir / "video_quality_rules.json").write_text(
+                    json.dumps({"min_video_bitrate_kbps": 500}), encoding='utf-8')
+                _pr.CONFIG_DIR = tmpdir
+                _pr.OUTPUT_DIR = tmpdir / "slot"
+
+                cfg_path = tmpdir / "cfg.json"
+                cfg_path.write_text("{}", encoding='utf-8')
+
+                state = PipelineState(tmpdir / "pipeline_state.json")
+                runner = PipelineRunner.__new__(PipelineRunner)
+                runner.state = state
+                runner.force = False
+                runner.config = {}
+                runner.config_path = cfg_path
+                runner.html_project = "case168"
+                runner.source_dir = tmpdir
+                runner.html_path = tmpdir / "index.html"
+                runner.temp_dir = tmpdir
+                runner.tts_dir = tmpdir / "tts_44k"
+                runner.render_raw = tmpdir / "render_raw.mp4"
+                runner.output_file = _pr.OUTPUT_DIR / "case168.mp4"
+                runner.gate_mode = "render"
+                runner.video_type = ""
+                runner.quick_fix = False
+
+                state.mark_started("postprocess")
+                state.mark_completed("postprocess", runner._fingerprint("postprocess"))
+
+                # A：候选位与槽位皆无成片 → 缓存不得复用
+                tc.assert_equal(runner._step_dirty_reason("postprocess"),
+                                "delivery-media-missing",
+                                "A1 两者皆缺席判 delivery-media-missing（不读成缓存可复用）")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    tc.assert_true(not runner._can_skip("postprocess"),
+                                   "A2 _can_skip 拒绝复用并重跑")
+
+                # B：候选件封存在位 → 复用
+                cand = runner._staged_media()
+                cand.parent.mkdir(parents=True, exist_ok=True)
+                cand.write_bytes(b"\x00" * 16)
+                tc.assert_equal(runner._step_dirty_reason("postprocess"), None,
+                                "B1 候选件在位时输入未变可复用")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    tc.assert_true(runner._can_skip("postprocess"),
+                                   "B2 _can_skip 放行")
+
+                # C：候选移走、槽位在位（已发布形制）→ 复用
+                cand.unlink()
+                slot = runner.output_file
+                slot.parent.mkdir(parents=True, exist_ok=True)
+                slot.write_bytes(b"\x00" * 16)
+                tc.assert_equal(runner._step_dirty_reason("postprocess"), None,
+                                "C1 已发布后候选不在位但槽位在位仍可复用")
+
+                # D：归档移走槽位（两者皆空）→ 再次失效，不迟到下游才暴露
+                slot.unlink()
+                tc.assert_equal(runner._step_dirty_reason("postprocess"),
+                                "delivery-media-missing",
+                                "D1 归档后两者皆无重新失效")
+
+                tc.mark_passed()
+        finally:
+            _pr.CONFIG_DIR = saved_config_dir
+            _pr.OUTPUT_DIR = saved_output_dir
+    except Exception as e:
+        tc.mark_failed("postprocess_cache_slot_in_place_sentinel error: " + str(e))
+    return tc
+
+
+def test_ci_gate_machine_readable_conclusion() -> RegressionTestCase:
+    """用例169：ci_gate --output 的机器可读门禁结论字段（2026-12-22）。
+
+    存在理由（A5 验收已知残余）：regression_test --output 只写回归结果面，
+    「门禁结论：PASS」只在 stdout，JSON 里 gate/gate_status/verdict 均取不到。
+    本用例锁：三段门禁布尔 → gate_status/gate_exit_code/gates 三键；回写保留
+    既有回归面字段；任一失败整体 FAIL；回归未落盘也写结论；写回失败显式 False。
+    """
+    tc = RegressionTestCase(
+        "ci_gate_machine_readable_conclusion",
+        "验证 ci_gate 将门禁结论写进 --output JSON 且写回失败不静默"
+    )
+    try:
+        script_dir = Path(__file__).parent
+        if str(script_dir) not in sys.path:
+            sys.path.insert(0, str(script_dir))
+        import ci_gate
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            out = td / "r.json"
+            out.write_text(json.dumps(
+                {"total_cases": 3, "passed": 3, "failed": 0, "not_run": 0},
+                ensure_ascii=False), encoding='utf-8')
+            c = ci_gate.summarize_gates([True, True, True])
+            tc.assert_equal(
+                [c.get("gate_status"), c.get("gate_exit_code"), c.get("gates")],
+                ["PASS", 0, {"syntax_smoke": "PASS", "regression": "PASS",
+                             "requirements": "PASS"}],
+                "A1 三段全过 → gate_status=PASS / gate_exit_code=0 / gates 逐项")
+            tc.assert_true(ci_gate.annotate_output(str(out), c),
+                           "A2 结论回写成功返回 True")
+            merged = json.loads(out.read_text(encoding='utf-8'))
+            tc.assert_true(merged.get("gate_status") == "PASS"
+                           and merged.get("gate_exit_code") == 0
+                           and merged.get("passed") == 3
+                           and merged.get("total_cases") == 3,
+                           "A3 回写保留回归面既有字段且结论字段可读")
+
+            c2 = ci_gate.summarize_gates([True, False, True])
+            tc.assert_equal([c2.get("gate_status"), c2.get("gate_exit_code"),
+                             c2.get("gates", {}).get("regression")],
+                            ["FAIL", 1, "FAIL"],
+                            "B1 任一门禁失败整体 FAIL，逐项点名失败门")
+            fresh = td / "fresh.json"
+            tc.assert_true(ci_gate.annotate_output(str(fresh), c2)
+                           and json.loads(fresh.read_text(encoding='utf-8'))
+                           .get("gate_status") == "FAIL",
+                           "B2 回归未写盘时也落结论字段")
+
+            blocker = td / "blocker"
+            blocker.mkdir()
+            tc.assert_true(not ci_gate.annotate_output(str(blocker), c),
+                           "C1 目标路径不可写时显式 False（不静默读成已写入）")
+
+        tc.mark_passed()
+    except Exception as e:
+        tc.mark_failed("ci_gate_machine_readable_conclusion error: " + str(e))
+    return tc
+
+
+def test_mechanism_source_tier_gate() -> RegressionTestCase:
+    """用例170：机理类断言来源面门槛（2026-12-22，T1 门槛空转修复）。
+
+    存在理由：t1_required_types 旧门槛只在 status=verified 时生效，存量 43 条
+    mechanism 全是 inferred/T3，门槛从未触发过一次。本用例锁：非宽免 mechanism
+    事实不论状态须至少 1 条 T1/T2 来源且 quote 在该等级来源快照逐字命中（只命中
+    T3 不算）；无 T1/T2 来源时点名合法出路（改标 opinion/case/spec 或补来源）；
+    存量宽免按项目作用域＋事实 id 生效（存量放行、跨项目不生效、存量项目新增仍
+    受约束）；配置缺新键 fail-closed；宽免名单与全仓 mechanism 事实完全一致。
+    """
+    tc = RegressionTestCase(
+        "mechanism_source_tier_gate",
+        "验证 mechanism 不论状态须 T1/T2 来源且引文在该来源逐字命中，含存量宽免与配置 fail-closed"
+    )
+    try:
+        import hashlib as _hl
+        import json as _json
+        import tempfile
+        script_dir = Path(__file__).parent
+        if str(script_dir) not in sys.path:
+            sys.path.insert(0, str(script_dir))
+        import content_facts_gate as g
+
+        real_rules = g.load_rules()
+        td = Path(tempfile.mkdtemp(prefix="case170_"))
+        snap_t1 = "声压级在声源停止后衰减 60 分贝所需的时间即 RT60。"
+        snap_t3 = "RT60 是描述混响时间的通用指标，数值越大混响越强。"
+        counter = {"n": 0}
+
+        def _project(project="freshproj"):
+            counter["n"] += 1
+            pd = td / f"p{counter['n']}" / project
+            ev = pd / "证据"
+            ev.mkdir(parents=True, exist_ok=True)
+            (ev / "t1.txt").write_text(snap_t1, encoding="utf-8")
+            (ev / "t3.txt").write_text(snap_t3, encoding="utf-8")
+            return pd
+
+        def _ledger(pd, facts):
+            srcs = [
+                {"id": "S1", "kind": "paper", "tier": "T1", "title": "一手论文",
+                 "snapshot": "证据/t1.txt",
+                 "sha256": _hl.sha256((pd / "证据" / "t1.txt").read_bytes()).hexdigest()},
+                {"id": "S3", "kind": "other", "tier": "T3", "title": "二手讲义",
+                 "snapshot": "证据/t3.txt",
+                 "sha256": _hl.sha256((pd / "证据" / "t3.txt").read_bytes()).hexdigest()},
+            ]
+            fp = pd / "facts.json"
+            fp.write_text(_json.dumps({"version": 1, "sources": srcs, "facts": facts},
+                                      ensure_ascii=False), encoding="utf-8")
+            return fp
+
+        def _mech(fid="F90", refs=("S1",), quote="声压级在声源停止后衰减 60 分贝所需的时间即 RT60",
+                  status="inferred", notes="来源未覆盖该工况，按模型推断"):
+            return {"id": fid, "claim": "RT60 是声压级衰减 60 dB 的时间",
+                    "type": "mechanism", "status": status, "sources": list(refs),
+                    "quote": quote, "notes": notes}
+
+        def _run(pd, facts, rules=None, project=None):
+            fp = _ledger(pd, facts)
+            return g.check(fp, [], rules or real_rules, project_name=project)
+
+        # A 新门槛对 inferred 机制事实生效（不再只在 verified 触发）
+        pd = _project()
+        r = _run(pd, [_mech()])
+        tc.assert_equal(r["status"], g.gs.PASS, f"A1 T1 来源且引文命中 → PASS：{r['violations']}")
+        tc.assert_equal([r["counts"]["mechanism_checked"],
+                         r["counts"]["mechanism_grandfathered"]], [1, 0],
+                        "A1b 受检计数=1、宽免=0")
+
+        r = _run(pd, [_mech(refs=("S3",), quote="RT60 是描述混响时间的通用指标")])
+        tc.assert_true(any("须至少有 1 条 T1/T2 来源" in v and "改标为 opinion/case/spec" in v
+                           for v in r["violations"]),
+                       f"A2 inferred 机制事实仅 T3 来源 → FAIL 且点名出路：{r['violations']}")
+        tc.assert_equal(r["status"], g.gs.FAIL, "A2b 判 FAIL 而非仅描述")
+
+        r = _run(pd, [_mech(refs=("S1", "S3"), quote="RT60 是描述混响时间的通用指标")])
+        tc.assert_true(any("未在 T1/T2 来源快照中逐字命中" in v for v in r["violations"]),
+                       f"A3 引文只命中 T3 来源不算支撑：{r['violations']}")
+
+        r = _run(pd, [_mech(quote="")])
+        tc.assert_true(any("须写 quote" in v for v in r["violations"]),
+                       f"A4 机制事实缺 quote → FAIL：{r['violations']}")
+
+        # B 存量宽免：按项目作用域 + 事实 id；新增事实不受宽免
+        gf_rules = _json.loads(_json.dumps(real_rules, ensure_ascii=False))
+        gf_rules["legacy_mechanism_grandfather"].append(
+            {"project": "legacy-x", "facts": ["F1"], "note": "用例170 夹具：模拟存量宽免"})
+        pdg = _project("legacy-x")
+        t3f = _mech(fid="F1", refs=("S3",), quote="RT60 是描述混响时间的通用指标")
+        r = _run(pdg, [t3f], rules=gf_rules, project="legacy-x")
+        tc.assert_equal([r["status"], r["counts"]["mechanism_grandfathered"],
+                         r["counts"]["mechanism_checked"]],
+                        [g.gs.PASS, 1, 0],
+                        f"B1 宽免名单内事实（T3/inferred）放行并记宽免计数：{r['violations']}")
+        r = _run(pdg, [t3f], rules=gf_rules, project="other-proj")
+        tc.assert_equal(r["status"], g.gs.FAIL,
+                        "B2 宽免按项目作用域匹配（同名事实换项目不生效）")
+        r = _run(pdg, [t3f, _mech(fid="F91", refs=("S3",), quote="RT60 是描述混响时间的通用指标")],
+                 rules=gf_rules, project="legacy-x")
+        tc.assert_true(any("F91" in v and "须至少有 1 条 T1/T2 来源" in v for v in r["violations"]),
+                       f"B3 存量项目新增机制事实不在宽免内 → FAIL：{r['violations']}")
+
+        # C 判据 fail-closed
+        def _bad(mut):
+            doc = _json.loads(_json.dumps(real_rules, ensure_ascii=False))
+            mut(doc)
+            p = td / "bad_rules.json"
+            p.write_text(_json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            return g.load_rules(p)
+
+        for label, mut, needle in (
+                ("C1 缺 mechanism_allowed_tiers",
+                 lambda d: d.pop("mechanism_allowed_tiers"), "mechanism_allowed_tiers"),
+                ("C2 空 mechanism_allowed_tiers",
+                 lambda d: d.update({"mechanism_allowed_tiers": []}), "mechanism_allowed_tiers"),
+                ("C3 宽免条目缺 note",
+                 lambda d: d["legacy_mechanism_grandfather"].append(
+                     {"project": "x", "facts": ["F1"]}), "note")):
+            try:
+                _bad(mut)
+                tc.assert_true(False, f"{label} 应抛 RulesBroken")
+            except g.RulesBroken as e:
+                tc.assert_true(needle in str(e), f"{label} 点名：{e}")
+
+        # D 存量宽免名单与全仓 mechanism 事实覆盖一致（仅开发仓面）
+        hf = SUITE_SCRIPT_DIR.parent / "源码" / "hyperframes"
+        gf_map = {e["project"]: set(e["facts"])
+                  for e in real_rules["legacy_mechanism_grandfather"]}
+        if not any((hf / p / "facts.json").is_file() for p in gf_map):
+            tc.assert_equal(export_repo_face(tc), "published",
+                            "D0 发布仓面不含业务台账，存量覆盖检查不适用")
+        else:
+            actual = {}
+            for fp in sorted(hf.glob("*/facts.json")):
+                doc = _json.loads(fp.read_text(encoding="utf-8"))
+                ids = {str(x.get("id")) for x in (doc.get("facts") or [])
+                       if isinstance(x, dict) and x.get("type") == "mechanism"}
+                if ids:
+                    actual[fp.parent.name] = ids
+            missing = {k: sorted(actual[k] - gf_map.get(k, set())) for k in actual
+                       if actual[k] - gf_map.get(k, set())}
+            stale = {k: sorted(v - actual.get(k, set())) for k, v in gf_map.items()
+                     if v - actual.get(k, set())}
+            tc.assert_equal([missing, stale], [{}, {}],
+                            "D1 宽免名单与全仓 mechanism 事实完全一致（不漏不陈）")
+
+        # E 导出面隔离：宽免名单含业务项目名，不得内联进会导出公开仓的判据文件本身
+        raw_doc = _json.loads(g.RULES_FILE.read_text(encoding="utf-8"))
+        tc.assert_equal(raw_doc.get("legacy_mechanism_grandfather"), [],
+                        "E1 导出判据文件内联宽免名单须为空（业务项目名不得进公开面）")
+        tc.assert_true(bool(str(raw_doc.get("legacy_mechanism_grandfather_dev_file")
+                                or "").strip()),
+                       "E2 判据文件须指向开发仓专用宽免文件（名单本体住 config_dev/ 不导出）")
+        tc.mark_passed()
+    except Exception as e:
+        import traceback
+        tc.mark_failed("mechanism_source_tier_gate error: " + str(e) + "\n"
                        + traceback.format_exc())
     return tc
 

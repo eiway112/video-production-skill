@@ -1397,6 +1397,11 @@ class PipelineRunner:
                              # 而预检缓存照常命中"——台账正是最容易只改事实、不改 HTML 的输入。
                              "content_facts_script": SCRIPTS / "content_facts_gate.py",
                              "content_facts_rules": quality_dir / "content_facts_rules.json",
+                             # 2026-12-22 机理来源门槛：判据文件经 legacy_mechanism_grandfather_dev_file
+                             # 实际读取开发仓专用宽免名单（住 config_dev/，不导出公开仓）。
+                             # 不登记即"改了宽免名单而预检缓存照常命中"（A06 同族）。
+                             "content_facts_grandfather": (CONFIG_DIR.parent / "config_dev" /
+                                                           "content_facts_grandfather.json"),
                              "content_facts_ledger": self.html_path.parent / str(
                                  (getattr(self, "config", {}) or {}).get("content_facts")
                                  or "facts.json"),
@@ -1928,6 +1933,7 @@ class PipelineRunner:
           no-fingerprint — 历史状态无指纹，不予信任
           inputs-changed — 输入指纹与完成时刻不一致（上游已变化）
           content-invalid — render_raw 未通过内容检查，缓存不得复用
+          delivery-media-missing — postprocess 的候选位与交付槽位均无成片（已归档/被移走）
           technical-evidence-invalid — 完工报告身份或审计证据不可用
         """
         rec = self.state.data.get("steps", {}).get(step, {})
@@ -1942,6 +1948,12 @@ class PipelineRunner:
             status, _ = _render_content_status(self.render_raw)
             if status not in (gs.PASS, gs.NOT_APPLICABLE):
                 return "content-invalid"
+        if step == "postprocess":
+            # 在位性哨兵：输入未变不等于产物还在。合法归档/手工移走成片后，
+            # 旧缓存仍报 passed，要迟到 completion_report 才暴露。候选位与
+            # 交付槽位都无成片即拒绝复用（与 _qualified_media 同一取数口径）。
+            if self._qualified_media()[1] == "absent":
+                return "delivery-media-missing"
         if step == "completion_report":
             video_path, _ = self._delivery_paths()
             usable, _ = acceptance.technical_evidence_usable(
@@ -2014,6 +2026,10 @@ class PipelineRunner:
         if reason == "content-invalid":
             status, message = _render_content_status(self.render_raw)
             print(f"  [STALE] Render cache rejected ({status}): {message} — re-running")
+            return False
+        if reason == "delivery-media-missing":
+            print("  [STALE] Postprocess cache rejected: 候选位与交付槽位均无成片"
+                  "（已被归档或移走）— re-running")
             return False
         if reason == "technical-evidence-invalid":
             video_path, _ = self._delivery_paths()
