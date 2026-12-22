@@ -42641,6 +42641,7 @@ def test_ci_gate_machine_readable_conclusion() -> RegressionTestCase:
     「门禁结论：PASS」只在 stdout，JSON 里 gate/gate_status/verdict 均取不到。
     本用例锁：三段门禁布尔 → gate_status/gate_exit_code/gates 三键；回写保留
     既有回归面字段；任一失败整体 FAIL；回归未落盘也写结论；写回失败显式 False。
+    发布仓面（ci_gate.py 按清单 §2.3 不导出）走缺席即锁分支，与用例 108 同形制。
     """
     tc = RegressionTestCase(
         "ci_gate_machine_readable_conclusion",
@@ -42648,6 +42649,11 @@ def test_ci_gate_machine_readable_conclusion() -> RegressionTestCase:
     )
     try:
         script_dir = Path(__file__).parent
+        if export_repo_face(tc) == "published":
+            tc.assert_equal((script_dir / "ci_gate.py").is_file(), False,
+                            "D1 发布仓面 ci_gate.py 按清单 §2.3 不导出（缺席即锁）")
+            tc.mark_passed()
+            return tc
         if str(script_dir) not in sys.path:
             sys.path.insert(0, str(script_dir))
         import ci_gate
