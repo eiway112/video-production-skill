@@ -3179,7 +3179,7 @@ def test_delivery_audit_fixture_verdict() -> RegressionTestCase:
                             "the runtime audit reports exactly the dimensions the code declares")
 
             # 8b. 纯 BGM（tts_enabled=false）字幕同基名类型化豁免：豁免 srt 腿但不禁用禁用词腿；
-            #     有旁白项目缺 srt 仍必须判 FAIL（2026-12-23 eiway-wsi-demo-bgm 实测缺口回填）。
+            #     有旁白项目缺 srt 仍必须判 FAIL（2026-12-23 纯BGM样片实测缺口回填）。
             narration.write_text(json.dumps({"scenes": [
                 {"scene_id": 1, "start": 0, "end": 10, "narration": "测试旁白", "type": "gsap"}
             ]}, ensure_ascii=False), encoding="utf-8")
