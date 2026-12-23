@@ -368,8 +368,19 @@ def run_delivery_audit(report: Dict[str, Any],
         if hits:
             d3_reasons.append(f"prohibited term(s) {hits} in '{stem}'")
     srt_note = "no prohibited terms, srt/mp4 same stem"
+    # 与 pipeline_runner / media_qa_gate 同一类型化字幕豁免：tts_enabled 显式 false 时
+    # 字幕整组不适用、管线不传 --subtitle-file；此处仅豁免字幕同基名腿，禁用词检查照常。
+    _tts_val = cfg.get("tts_enabled", True)
+    if isinstance(_tts_val, str):
+        _tts_on = _tts_val.strip().lower() not in ("false", "0", "no", "off", "")
+    elif _tts_val is None:
+        _tts_on = True
+    else:
+        _tts_on = bool(_tts_val)
     if audit_rules.get("require_srt_same_stem", True):
-        if not subtitle_file:
+        if not _tts_on:
+            srt_note += "；tts_enabled=false 纯 BGM 类型化字幕豁免（字幕同基名项不适用）"
+        elif not subtitle_file:
             d3_reasons.append("subtitle file not provided — cannot confirm same-stem delivery")
         else:
             video_stem = Path(video_file).stem

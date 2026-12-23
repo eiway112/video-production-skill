@@ -3178,6 +3178,47 @@ def test_delivery_audit_fixture_verdict() -> RegressionTestCase:
             tc.assert_equal(set(audit["dimensions"]), _declared,
                             "the runtime audit reports exactly the dimensions the code declares")
 
+            # 8b. 纯 BGM（tts_enabled=false）字幕同基名类型化豁免：豁免 srt 腿但不禁用禁用词腿；
+            #     有旁白项目缺 srt 仍必须判 FAIL（2026-12-23 eiway-wsi-demo-bgm 实测缺口回填）。
+            narration.write_text(json.dumps({"scenes": [
+                {"scene_id": 1, "start": 0, "end": 10, "narration": "测试旁白", "type": "gsap"}
+            ]}, ensure_ascii=False), encoding="utf-8")
+            base_cfg_text = cfg_path.read_text(encoding="utf-8")
+            base_cfg_obj = json.loads(base_cfg_text)
+            try:
+                bgm_cfg = dict(base_cfg_obj, tts_enabled=False)
+                cfg_path.write_text(json.dumps(bgm_cfg, ensure_ascii=False), encoding="utf-8")
+                bgm_aud = run_delivery_audit(_base_report(), str(video_ok), None,
+                                             str(state_path), str(cfg_path))
+                tc.assert_true(bgm_aud["dimensions"]["delivery_compliance"]["passed"],
+                               "pure BGM without subtitle passes delivery_compliance")
+                tc.assert_true(bgm_aud["passed"],
+                               "pure BGM full audit passes without subtitle_file")
+                tc.assert_true("纯 BGM" in bgm_aud["dimensions"]["delivery_compliance"]["evidence"],
+                               "pure BGM srt exemption is named in evidence, not silent")
+                # string "false" coercion parity with pipeline_runner._coerce_bool
+                cfg_path.write_text(json.dumps(dict(base_cfg_obj, tts_enabled="false"), ensure_ascii=False), encoding="utf-8")
+                bgm_str_aud = run_delivery_audit(_base_report(), str(video_ok), None,
+                                                str(state_path), str(cfg_path))
+                tc.assert_true(bgm_str_aud["dimensions"]["delivery_compliance"]["passed"],
+                               "string tts_enabled=false also exempts srt stem check")
+                # prohibited terms still block pure BGM
+                cfg_path.write_text(json.dumps(bgm_cfg, ensure_ascii=False), encoding="utf-8")
+                bgm_bad = run_delivery_audit(_base_report(), str(video_bad), None,
+                                             str(state_path), str(cfg_path))
+                tc.assert_true(not bgm_bad["dimensions"]["delivery_compliance"]["passed"],
+                               "prohibited term still fails pure BGM delivery_compliance")
+                # TTS projects must still fail when subtitle_file is omitted
+                cfg_path.write_text(base_cfg_text, encoding="utf-8")
+                tts_no_srt = run_delivery_audit(_base_report(), str(video_ok), None,
+                                                str(state_path), str(cfg_path))
+                tc.assert_true(not tts_no_srt["dimensions"]["delivery_compliance"]["passed"],
+                               "TTS delivery without subtitle_file still fails delivery_compliance")
+                tc.assert_true("subtitle file not provided" in tts_no_srt["dimensions"]["delivery_compliance"]["evidence"],
+                               "TTS missing subtitle reason unchanged")
+            finally:
+                cfg_path.write_text(base_cfg_text, encoding="utf-8")
+
             # 9. 主入口必须与六维契约消费同一通过态集合；不写报告文件，只验真实退出语义。
             import contextlib
             import io
@@ -19932,8 +19973,11 @@ def test_vacuum_probe_carries_referenced_assets() -> RegressionTestCase:
             # 归因（实测，不靠猜）：git 的 pathspec 随 cwd 解析——"绝对 pathspec +
             # cwd=脚本目录"这一组合恒 0 命中，而两个因素各自单独都不致命（仓根 cwd 下
             # 绝对 pathspec 可用）。98-M7 摘的正是 cwd 这条腿。
-            # 开发仓按设计业务项目全量入 git，故 tracked 面应等于磁盘面；
-            # 出现差额即有项目未跟踪——硬判红并点名（新增项目须随批入库）。
+            # 开发期业务试片未验收前可不入 git index（git ls-files 读 index，旧 H2e 迫使
+            # 业务片先 git add 才能过 ci_gate）。本段裁定对象是 _tracked_index_html 取数腿
+            # 本身：不断链（H2c）、pathspec 不失配（H2d）、返回项均为 base 下真实项目
+            # index.html（H2e）；磁盘未跟踪项目只作描述读数，不进断言。
+            # 98-M7 摘 cwd 使 dev_tracked 变空表，H2d 与 H2e 仍同源落红（expect 不变）。
             dev_tracked = _tracked_index_html(base)
             tc.assert_true(dev_tracked is not None,
                            "H2c 开发仓 tracked 取数腿断了（helper 返回 None）——"
@@ -19942,12 +19986,16 @@ def test_vacuum_probe_carries_referenced_assets() -> RegressionTestCase:
                 tc.assert_true(len(dev_tracked) >= 1,
                                f"H2d 开发仓 tracked 面为空（磁盘 {len(projects)} 份）＝pathspec 失配")
                 tracked_keys = {str(x.resolve()) for x in dev_tracked}
+                disk_keys = {str(h.resolve()) for h in projects}
+                phantom = sorted(tracked_keys - disk_keys)
                 untracked = [h.parent.name for h in projects
-                             if str((base / h.parent.name / "index.html").resolve())
-                             not in tracked_keys]
-                tc.assert_equal(untracked, [],
-                                f"H2e 磁盘有而 tracked 无的项目（不影响本段裁定，但须可见）："
-                                f"{untracked[:5]}")
+                             if str(h.resolve()) not in tracked_keys]
+                tc.assert_equal([len(dev_tracked) >= 1, phantom], [True, []],
+                                f"H2e tracked 面非空且全部落在 base 真实项目内"
+                                f"（未跟踪业务试片 {len(untracked)} 个属开发期正常态，不裁定）")
+                if untracked:
+                    print(f"  [H2-INFO] 磁盘未跟踪业务试片 {len(untracked)} 个"
+                          f"（开发期正常态，不裁定）：{untracked[:5]}")
         tc.mark_passed()
     except Exception as e:
         import traceback

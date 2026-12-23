@@ -9,7 +9,7 @@ description: 通过现有视频制作工作流（Doc2Video → AI导演 → Hype
 
 **本 Skill 是编排协议，不是独立工具**：包内只有本文件，不含任何脚本。下文所有命令都住在视频制作工作流仓的 `程序文件/脚本/` 下——未取到该仓时，阶段0 的 `python config_manager.py` 即报 `FileNotFoundError`。**属环境未就绪，不得据此判本 Skill 失效，也不得据此改判据。**
 
-工作流仓为公开仓，GitHub 与 Gitee 双端点同名同内容：
+视频制作工作流分双仓：**私有开发仓**是唯一开发源与业务生产工作区（业务视频/字幕/配置/交付成果一律在此制作）；**公开发布仓**只接收导出产物，其公开地址 GitHub 与 Gitee 双端点同名同内容（使用者安装面，不得在公开仓克隆里做业务生产）：
 
 - `https://github.com/eiway112/video-production-skill`
 - `https://gitee.com/eiway112/video-production-skill`
@@ -102,11 +102,11 @@ python config_manager.py
 
 ### 阶段D：流水线执行 + 交付（代码执行）
 
-1. 首次执行入口：
+1. 首次执行入口（默认模式即可；`--fresh` 是重置重跑，不是首次必带）：
    ```bash
-   python pipeline_runner.py --config <项目名>.json --fresh
+   python pipeline_runner.py --config <项目名>.json
    ```
-   修订轮用 `--resume`；长任务后台执行并等待完成通知。恢复、预算、增量渲染和交付槽位纪律只指向 `agents.md`「错误恢复纪律」，此处不复述。
+   修订轮用 `--resume`；长任务后台执行并等待完成通知。长视频（≥300s）或已有渲染/交付产物时 `--fresh` 必须追加 `--confirm-fresh`（守卫 `_fresh_guard`），禁止把 `--fresh` 当通用修复手段。恢复、预算、增量渲染和交付槽位纪律只指向 `agents.md`「错误恢复纪律」，此处不复述。
 2. 失败处理入口：定点修复后 `--resume`；字幕/BGM 排查可用 `--quick-fix`，但它不产生可交付产物。禁止用 `--force` 绕过门禁。同一问题修复超过 3 次仍无改善 → 停止，输出阻塞报告等用户方向。
 3. 唯一验收入口：pipeline 的 `completion_report` 步。该步执行 `generate_completion_report.py --audit --config-file`，技术报告通过后才写交付登记，再投影四轴状态；不得对同一报告重复后置审计。
 4. 停止条件：普通内容制作在四轴投影后停止；只有共享 Harness 变更才进入工程验收。受控计费 TTS 不单独定 L3；本仓 engineering 仍按既有契约提供 Critic/Evaluator 证据，父协议只在共享验收判据、治理机制或跨项目安全边界变更等条件下强制三角色。工程证据失配先重审并显式 `--rebaseline`，失败投影不推进旧基线。渲染后冻结共享代码和配置，阻断交付的问题集中修复并只重渲一次；Evaluator 终审只对冻结候选出具。外部协议强制 L3 时只对最终交付物和最终代码差异执行一次。

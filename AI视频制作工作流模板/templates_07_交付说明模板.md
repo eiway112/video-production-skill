@@ -30,21 +30,27 @@
 
 ## 零渲染前置复核
 
-各门禁的当轮读数由执行者从流水线输出抄录；**本表是这些读数唯一的版本化留痕面**——
+各门禁的当轮读数由执行者**从链内留痕抄录**；**本表是这些读数唯一的版本化留痕面**——
 `temp/`、`_pause_audit.json`、`completion_report.json` 与流水线日志全在 `.gitignore` 的
 `过程产物/` 之下，交付后不可追溯。留空即等于"没跑"，不得事后凭印象补填。
+**禁止为填本表在链外重跑 `preflight --mode render`、`preview` 或 `generate_completion_report.py --audit`**：
+链内 `preflight` 步、`preview` 步与 `completion_report` 步（已带 `--audit`）已真实执行并阻断，链外复跑只会刷新时间戳
+且把输出写进不入 git 的目录，不增加任何版本化证据。抄录来源：`pipeline_state.json`（`steps` 与 `vacuum_precheck` 等键）、
+链内预检取证 `过程产物/临时产物/_取证/<日期>/preflight_render_*.json`、`<项目temp>/preview_report.txt`、
+`completion_report.json` 的 `audit.dimensions` 与链 stdout 日志（含 `[DELIVERY AUDIT]` 与 `[PAUSE-AUDIT]` 行）。
+链未跑完对应步时走 `pipeline_runner.py --step <对应步>` 补链（如 `--step completion_report`），不直跑散装判据命令。
 
 | 判据 | 读数 |
 |---|---|
-| 预检 `preflight_check --mode render` | {PASS/FAIL，error/warning 计数与良性项说明} |
+| 预检 `preflight_check --mode render`（链内 preflight 步） | {PASS/FAIL，error/warning 计数与良性项说明；抄自链内 preflight 取证 JSON 的 `result`/`error_count`/`warning_count` 与 `pipeline_state.json.steps.preflight`} |
 | 词级 cue 声明契约 | {声明条数／是否全部可定位} |
 | 停顿声明（`pause_marks`） | {条数／覆盖场数／是否可执行} — **仅 `tts_engine: qwen` 存量项目适用**；ElevenLabs（现主引擎）不解析 SSML `<break>`，本行填 N/A 并写明引擎。权威源 `AGENTS.md`「TTS 引擎纪律」节 |
 | 停顿审计三桶（渲染前实测） | {连读桶 N 条／急促桶 M 条／无标点断词桶 K 处／未裁定位点数；来源 `[PAUSE-AUDIT]` 行，temp 读数不入 git}（第三桶 2026-11-05 增，判据单源 `intra_pause.classify_points`） |
 | 场景插入三腿（`check_scene_insert`） | {仅在增删/重排场景时填} |
 | 章级条（`check_chapter_bar`） | {章名格／刻度格配对} |
-| 预览 `instant_preview` | {安全区／文字塌陷／柱状溢出／动画密度四判据} |
-| 空窗预判（渲染前置） | {实测 N/M 场过；曾用 --force 须写明} |
-| 交付审计 `--audit` | {六维逐项 PASS 与关键读数} |
+| 预览 `instant_preview`（链内 preview 步或渲染前直调） | {安全区／文字塌陷／柱状溢出／动画密度四判据；抄自 `preview_report.txt` 与 `state` 预览读数，不为填表重跑} |
+| 空窗预判（链内渲染前置 `_vacuum_precheck_ok`） | {实测 N/M 场过；曾用 --force 须写明；抄自 `state.vacuum_precheck` 与链日志，不重跑} |
+| 交付审计 `--audit`（链内 completion_report 步已执行） | {六维逐项 PASS/N/A 与关键读数；抄自 `completion_report.json` 的 `audit.dimensions` 与链日志 `[DELIVERY AUDIT]`，禁止链外重复审计} |
 
 ## 字幕时间戳来源（必填，主路径命中率）
 
